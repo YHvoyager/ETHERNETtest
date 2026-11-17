@@ -607,7 +607,7 @@ DISPATCH_PROMPT = """你是一个指令分派器。把用户的一句话翻译�
 
 
 def ask_llm_for_plan(text: str, explain: Optional[List[str]] = None,
-                     timeout: float = 30.0) -> RuleHit:
+                     timeout: Optional[float] = None) -> RuleHit:
     """
     问一次 LLM，拿回 Plan。失败/不合格一律返回 None（= 拒绝）。
 
@@ -615,6 +615,10 @@ def ask_llm_for_plan(text: str, explain: Optional[List[str]] = None,
     """
     import urllib.error
     import urllib.request
+
+    if timeout is None:
+        # 云端 30s 够用；本机小模型（~18 token/s）要放宽，见 agent._llm_timeout
+        timeout = agent._llm_timeout(30.0)
 
     log = explain if explain is not None else []
     try:

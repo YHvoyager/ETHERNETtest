@@ -656,6 +656,49 @@ bit  = y & 7          // bit0 在最上面
 | **沙箱注入辅助函数，不放行 `import bitmap`** | 放行会把 gdi32/ctypes 暴露进沙箱，且 GDI 句柄有进程级上限，子线程反复进出不安全。注入一个绑好的 `draw_text()` 既给了能力又没开新面 |
 | **辅助函数起名 `draw_text` 而不是 `text`** | LLM 会把 `text` 当普通名词当变量名（缓存里真出现过 `text = "NI HAO"`），一旦局部变量遮蔽了注入的全局函数，调用时报 `'str' object is not callable`。动词开头不会被这么用 |
 
+#### 3.12.0 换成本机大模型（2026-11-17 起）
+
+`agent.py` / `dispatcher.py` / `api.py` 里的 LLM 调用**全部只认环境变量**，
+所以换成"本机跑"不需要改代码，只要四个变量（`pc_agent/run_local.bat` 已经写好）：
+
+```
+OLED_AGENT_BASE_URL=http://127.0.0.1:8091/v1     ← 本机 ninfer 引擎，OpenAI 兼容
+OLED_AGENT_MODEL=ninfer-local
+OLED_AGENT_API_KEY=local                         ← 本机不校验；_llm_config 对 127.0.0.1/localhost 自动放行
+OLED_AGENT_LLM_TIMEOUT=180                       ← 关键，见下
+```
+
+| 入口 | 用途 |
+|---|---|
+| `pc_agent\run_local.bat "画一个正在转的电风扇"` | 命令行跑（参数原样透传给 `agent.py`） |
+| `pc_agent\run_local_api.bat` | 起 HTTP 服务（`--open` 自动开浏览器） |
+
+**为什么必须加 `OLED_AGENT_LLM_TIMEOUT`**：`ask_llm_for_code` 原来写死 60s、
+`ask_llm_for_plan` 写死 30s —— 那是按云端定的。本机 27B 三值模型解码只有
+**~18 token/s**，写一段 500 字的绘图代码要 16s，稍复杂就顶到 60s 被
+`socket timeout` 误判成"模型挂了"。现在两条路径都走 `agent._llm_timeout(默认值)`，
+环境变量能覆盖（填错或没填就用默认值，不会崩）。
+
+> ⚠ **`_llm_config()` 对本地地址放行空 key**：以前本机引擎也得编个假 key 才能跑，
+> 现在只要 base_url 里含 `127.0.0.1` / `localhost` / `0.0.0.0`，key 留空自动填 `local`。
+
+**知识问答多了一条兜底（`api.py` 的 `knowledge`）**：先查
+`knowledge_db.json`（离线四科，命中即 0 延迟、不花模型）；**没命中才**调
+`agent.answer_knowledge()` 让模型答，答案被提示词压到「≤100 字、≤3 行、每行 ≤18 字」
+（128×64 屏一页只放得下 4 行 × 8 汉字），然后照旧用 `PAGER.show()` 分页推到 OLED。
+返回里多一个 `source: "db" | "llm"` 字段，一眼能看出答案从哪来。
+
+**实测（本机 8091，RTX 4060 Laptop）**：
+
+| 场景 | 耗时 | 结果 |
+|---|---|---|
+| 分派"帮我在屏幕上弄一个会转的电风扇" | 3.1s | `{"action":"draw", ...}` 合法 JSON |
+| 让模型写绘代码（同上） | 16.3s / 510 字 | 沙箱编译通过，20.0 fps 播 12 秒 |
+| 知识"什么是卡尔曼滤波" | 分派 2.8s + 回答 2.1s | 答案 2 行，OLED 分 2 页 |
+
+> 提醒：本机模型只有 **18 tok/s**，写复杂画面容易写出跑不动的代码；云端模型
+> 写码质量仍明显更好。本地跑的价值是**离线 + 不花钱 + 隐私**，不是更快。
+
 ### 3.12.1 `pc_agent/dispatcher.py` —— 一句话 → 结构化指令（阶段一）
 
 用户输入**自然语言**（"把灯打开"、"播个烟花"、"屏幕上一个字都没了"），
@@ -1387,6 +1430,27 @@ clangd `.cache/`、`__pycache__/`、OS 垃圾文件，以及 **`pc_agent/dispatc
 ## 10. 变更日志
 
 > **每次改动代码后在此追加一条，最新的在最上面。**
+
+### 2026-11-17 — pc_agent 接本机大模型（离线跑绘画 + 知识问答）
+
+**动机**：`DEEPSEEK_API_KEY` 是用户级环境变量，早已启动的服务进程读不到 →
+凡是规则层认不出的说法全部退化成「没听懂」。本机已部署 ninfer 引擎
+（`http://127.0.0.1:8091/v1`，OpenAI 兼容，模型 `ninfer-local`），改用它即可
+**离线、不花钱、不需要 key**。
+
+**改法**：
+
+- `agent.py`：新增 `_is_local()`（本地地址自动放行空 key，填 `local`）、
+  `_llm_timeout()`（读 `OLED_AGENT_LLM_TIMEOUT`）、`_chat_text()`（统一 urllib 调用与
+  错误文案）；`ask_llm_for_code` / `dispatcher.ask_llm_for_plan` 的写死超时改为可覆盖；
+  新增 `KNOWLEDGE_PROMPT` + `answer_knowledge()`。
+- `api.py`：`knowledge` 分支加 LLM 兜底（db 没命中才问模型），返回多一个 `source` 字段。
+- 新增 `run_local.bat` / `run_local_api.bat`（四变量一次设好）。
+
+**关键数字**：分派 3.1s、写绘图代码 16.3s、知识回答 2.1–2.3s；绘画 20.0fps 稳定。
+
+**教训**：云端默认的 30/60 秒超时对 18 tok/s 的本地模型太短，会被误判成「模型挂了」；
+所有 LLM 调用都必须可配超时。
 
 ### 2026-11-17 — OLED 从 I2C 换成 8080 并口（屏终于亮了）
 

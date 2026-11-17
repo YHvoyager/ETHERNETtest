@@ -33,6 +33,34 @@ set DEEPSEEK_API_KEY=sk-xxxx
 python pc_agent/agent.py "一双慢慢眨的眼睛，瞳孔跟着左右看"
 ```
 
+## 用本机大模型跑（不联网、不要 key）
+
+工程根下的 `pc_agent\run_local.bat` 已经把这四个环境变量设好了，
+指向本机的 OpenAI 兼容接口（默认 ninfer 引擎 `http://127.0.0.1:8091/v1`）：
+
+```bat
+set OLED_AGENT_BASE_URL=http://127.0.0.1:8091/v1
+set OLED_AGENT_MODEL=ninfer-local
+set OLED_AGENT_API_KEY=local          :: 本机引擎不校验，随便填
+set OLED_AGENT_LLM_TIMEOUT=180        :: 小模型每秒 ~18 token，云端默认超时会误判
+```
+
+| 想干什么 | 跑什么 |
+|---|---|
+| 命令行画一个 | `pc_agent\run_local.bat "画一个正在转的电风扇"` |
+| 起浏览器界面 | `pc_agent\run_local_api.bat` |
+
+两条 LLM 路径都会走本机引擎：
+
+- **绘画**：规则层认不出来的说法才问模型，让它写 `draw(c,t,p)`，沙箱编译通过才发板子。
+  实测一句"画一个正在转的电风扇" → **16 秒**出代码、编译通过、20.0fps 播 12 秒。
+- **知识问答**：先查 `knowledge_db.json`（离线四科，命中就是 0 延迟）；
+  **没命中才问模型**，答案压到 3 行内、每行 ≤18 字，按页推到 OLED。
+  实测"什么是卡尔曼滤波" → 分派 2.8s + 回答 2.1s → OLED 分了 2 页。
+
+> 想换回云端：不要用这两个 bat，直接 `set DEEPSEEK_API_KEY=...` 后跑 `agent.py` / `api.py`。
+> 本机引擎慢（解码 ~18 tok/s），复杂画面容易写崩；云端模型写代码质量仍然明显更好。
+
 ---
 
 ## 命令一览

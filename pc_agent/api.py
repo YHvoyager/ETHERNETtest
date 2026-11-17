@@ -252,16 +252,33 @@ def run_plan(plan: Dict[str, Any], host: str, port: int, timeout: float,
     if action == "knowledge":
         question = str(arg or "").strip()
         results = search(question, limit=2)
-        answer = format_results(results)
-        display_text = " ".join(item["topic"] + " " + item["summary"] for item in results[:2]) or "未找到相关知识"
+        source = "db"
+        if results:
+            answer = format_results(results)
+            display_text = (" ".join(item["topic"] + " " + item["summary"]
+                                     for item in results[:2]) or "未找到相关知识")
+        else:
+            # 本地知识库只覆盖写进去的四科主题。没命中就交给 LLM ——
+            # 配成本机 8091 引擎时这条路径完全离线、不花钱（见 agent._llm_config）。
+            # 不让它直接失败：用户问的常常是库外概念，以前只能回"没找到"。
+            try:
+                answer = agent.answer_knowledge(question)
+                source = "llm"
+            except agent.LLMError as e:
+                out["reply"] = format_results(results)
+                out["error"] = "知识库没命中，本地模型也不可用：%s" % e
+                return out
+            display_text = answer.replace("\n", " ").strip()
         try:
             page = PAGER.show(display_text, host, port)
             out["sent"] = ["KNOWLEDGE OLED PAGE 1/%d" % page["pages"]]
             out["page"] = page
             out["reply"] = answer
+            out["source"] = source
             out["ok"] = True
         except (BoardError, RuntimeError, OSError) as e:
             out["reply"] = answer
+            out["source"] = source
             out["error"] = "知识已检索，但 OLED 显示失败：%s" % e
         return out
     cmd = arg if action in ("cmd", "query") else None

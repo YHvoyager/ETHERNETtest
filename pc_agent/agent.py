@@ -198,21 +198,50 @@ class LLMError(RuntimeError):
     pass
 
 
+def _is_local(base: str) -> bool:
+    """base_url 指向本机？本机引擎（ninfer / Ollama / llama.cpp）不校验 Authorization。"""
+    b = (base or "").lower()
+    return ("127.0.0.1" in b) or ("localhost" in b) or ("0.0.0.0" in b)
+
+
 def _llm_config() -> Dict[str, str]:
     """从环境变量里凑出一份配置。key 没配就抛错。"""
+    base = os.environ.get("OLED_AGENT_BASE_URL", "https://api.deepseek.com")
     key = (os.environ.get("OLED_AGENT_API_KEY")
            or os.environ.get("DEEPSEEK_API_KEY")
            or os.environ.get("OPENAI_API_KEY")
            or "")
+    # 本机引擎根本不看这个头，没必要逼用户去编一个假 key
+    if not key and _is_local(base):
+        key = "local"
     if not key:
         raise LLMError(
             "没有配置 API key。请设置环境变量 DEEPSEEK_API_KEY，例如：\n"
             "    set DEEPSEEK_API_KEY=sk-xxxx\n"
             "（没配也能用：--anim 播内置动画，--code 播你自己的代码）"
         )
-    base = os.environ.get("OLED_AGENT_BASE_URL", "https://api.deepseek.com")
     model = os.environ.get("OLED_AGENT_MODEL", "deepseek-chat")
     return {"key": key, "base": base.rstrip("/"), "model": model}
+
+
+def _llm_timeout(default: float) -> float:
+    """
+    LLM 调用超时（秒）。
+
+    【为什么必须能调】默认的 30s/60s 是按云端定的。本机小模型每秒只有
+    15~20 token，写一段绘图代码要十几秒、偶尔还要二三十秒 —— 用云端默认值
+    会被 `socket timeout` 误判成"模型挂了"，其实只是慢。
+
+    环境变量 `OLED_AGENT_LLM_TIMEOUT` 覆盖；不设或填错就用调用方给的默认值。
+    """
+    raw = (os.environ.get("OLED_AGENT_LLM_TIMEOUT") or "").strip()
+    if not raw:
+        return default
+    try:
+        v = float(raw)
+    except ValueError:
+        return default
+    return v if v > 0 else default
 
 
 def _chat_url(base: str) -> str:
@@ -243,12 +272,13 @@ def _chat_url(base: str) -> str:
     return b + "/v1/chat/completions"
 
 
-def ask_llm_for_code(description: str, timeout: float = 60.0) -> str:
+def _chat_text(messages, temperature: float, max_tokens: int,
+               timeout: float, what: str) -> str:
     """
-    把用户的描述发给 LLM，拿回一段 draw() 代码。
+    发一次 chat/completions，返回第一个 choice 的正文。
 
-    故意不重试：写代码失败时，让用户看到真实的错误比自动重试更有用
-    （重试三次还是错，说明提示词或描述有问题，该改的是那些）。
+    抽出来是因为工程里现在有两条 LLM 用途（写绘图代码 / 答学科问题），
+    以前各写一份 urllib 调用，错误处理已经开始分叉了。
     """
     import urllib.error
     import urllib.request
@@ -257,12 +287,9 @@ def ask_llm_for_code(description: str, timeout: float = 60.0) -> str:
     url = _chat_url(cfg["base"])
     body = {
         "model": cfg["model"],
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": description},
-        ],
-        "temperature": 0.7,
-        "max_tokens": 2000,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
     }
 
     req = urllib.request.Request(
@@ -289,9 +316,78 @@ def ask_llm_for_code(description: str, timeout: float = 60.0) -> str:
     try:
         text = payload["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError):
-        raise LLMError("LLM 返回的结构看不懂：%s" % json.dumps(payload)[:400]) from None
+        raise LLMError("LLM 返回的结构看不懂（%s）：%s"
+                       % (what, json.dumps(payload)[:400])) from None
+
+    return text
+
+
+def ask_llm_for_code(description: str, timeout: float = None) -> str:
+    """
+    把用户的描述发给 LLM，拿回一段 draw() 代码。
+
+    故意不重试：写代码失败时，让用户看到真实的错误比自动重试更有用
+    （重试三次还是错，说明提示词或描述有问题，该改的是那些）。
+    """
+    if timeout is None:
+        timeout = _llm_timeout(60.0)
+
+    text = _chat_text(
+        [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": description},
+        ],
+        temperature=0.7,
+        max_tokens=2000,
+        timeout=timeout,
+        what="绘图代码",
+    )
 
     return _strip_code_fence(text)
+
+
+# ---------------------------------------------------------------------------
+# 知识问答兜底
+#
+# 【为什么要它】`pc_agent/knowledge_db.json` 是离线四科知识库，命中就秒回、
+# 不用模型。但它只覆盖写进去的那些主题 —— 用户问一个库里没有的概念，
+# 以前只能回"知识库中没有找到匹配内容"。现在有了本机小模型，可以让它
+# 补这一句，**离线、不花钱**。
+#
+# 提示词刻意压得很短：这模型每秒只有 ~18 token，答案写长了两件事都坏 ——
+# 一是等 1 分钟，二是 128x64 的屏一页只放得下 4 行 × 8 个汉字。
+# ---------------------------------------------------------------------------
+
+KNOWLEDGE_PROMPT = """你是大学理工科助教。请用最短的话回答问题。
+
+硬性要求：
+1. 只输出中文正文，不要寒暄，不要重复问题，不要加标题。
+2. 总共不超过 100 字，最多 3 行，每行不超过 18 字（答案要显示在 128x64 的小屏上）。
+3. 结构：第一句给结论，第二句给一条关键公式或一个易错点。
+4. 不要 Markdown（不要 #、*、-、`），公式用纯文本，例如 h(t)=e^-t*u(t)。
+5. 问题不属于信号与系统、数字信号处理、普通物理、机器人数学时，
+   只回一句：这个问题超出我的知识范围。
+"""
+
+
+def answer_knowledge(question: str, timeout: float = None) -> str:
+    """让 LLM 答一个本地知识库没命中的问题，返回纯文本答案。"""
+    if timeout is None:
+        # 本机小模型答 100 字要约 8~15 秒，留足余量
+        timeout = _llm_timeout(120.0)
+
+    text = _chat_text(
+        [
+            {"role": "system", "content": KNOWLEDGE_PROMPT},
+            {"role": "user", "content": question},
+        ],
+        temperature=0.3,
+        max_tokens=400,
+        timeout=timeout,
+        what="知识问答",
+    )
+
+    return _strip_code_fence(text).strip()
 
 
 def _strip_code_fence(text: str) -> str:

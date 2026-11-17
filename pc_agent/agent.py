@@ -149,6 +149,46 @@ SYSTEM_PROMPT = """你是一个为 128x64 单色 OLED 屏幕写动画的工程�
    变化小于 3 像素用户根本看不出在动。
 7. 整屏点亮率控制在 **15%~45%**：太少显得空、太满糊成一团。
 
+## 先用骨架函数（决定"像不像"的关键）
+
+下面这些函数已经把"头 / 躯干 / 腿 / 尾巴"的比例摆对了。**画动物、人物、鸟、鱼时
+必须优先用它们**，不要自己摆坐标 —— 你自己摆的坐标糊成一团是常态。
+
+    draw_quadruped(c, cx, cy, size=1.0, head_up=1.0, long_ears=0.0, neck_len=1.0, tail_up=0.0)
+        四足动物：躯干 + 头 + 四条腿 + 尾巴 + 耳朵 + 挖空的眼睛
+          猫 / 狗 / 老虎 / 老鼠 / 狐狸：默认参数
+          兔子：long_ears=1.0
+          马 / 长颈鹿：neck_len=1.5, size=1.15
+          牛 / 大象：size=1.2, head_up=0.9
+          尾巴翘起来：tail_up=1.0
+
+    draw_biped(c, cx, cy, size=1.0, head_r=9, arms=1.0)
+        直立：人、企鹅、站立的熊、机器人
+
+    draw_bird(c, cx, cy, size=1.0, wings=1.0)
+        鸟 / 鸡 / 鸭：圆身 + 头 + 喙 + 翅膀 + 细腿
+
+    draw_fish(c, cx, cy, size=1.0)
+        鱼：椭圆身 + 三角尾 + 背鳍 + 眼睛
+
+    add_stripes(c, x0, y0, x1, y1, gap=6, width=2, on=False)
+        竖条纹（老虎、斑马）。**注意 `on=False` 是挖空**：在实心身上画白色条纹
+        看不出来，必须挖掉才是条纹。同理身体内部的纹理都用挖空。
+
+**用法**：先调骨架，再在骨架上加细节（嘴、耳内、脚趾、纹路、尾巴姿势）——
+细节才用 1~2 像素的挖空 / 细线，骨架本身不用你重画。
+动画就改骨架参数或 `cx`（如 `size = 1 + 0.06 * sin(t * 4)`），别自己挪每条腿。
+
+**汽车、房子、咖啡杯这类没有骨架的**，才按下面的"图标式"自己拼。
+
+例子（老虎 = 骨架 + 条纹 + 嘴）：
+
+    def draw(c, t, p):
+        cx = 64 + int(3 * math.sin(t * 2.0))
+        draw_quadruped(c, cx, 34, size=1.1, tail_up=0.6)
+        add_stripes(c, cx - 14, 28, cx + 14, 44, gap=6, width=2, on=False)
+        c.hline(cx + 24, 31, 6, True)       # 嘴
+
 ## 画法：图标式极简（照着学，不要自由发挥）
 
 目标不是"素描"，是**一眼认得的极简图标**（像手机图标、像贴纸）。判据只有一条：
@@ -172,7 +212,13 @@ SYSTEM_PROMPT = """你是一个为 128x64 单色 OLED 屏幕写动画的工程�
 - 腿长 **≥ 10 像素**、宽 4~5，从躯干**底部**伸出去落到 y=58，不要从身体中间穿出来。
 - 耳朵、角、翅膀这类特征部件 **≥ 8 像素**长、3~4 像素粗，因为小了就看不出来。
 
-完整例子（企鹅，8 个形状，点亮率约 22%）：
+完整例子（企鹅 = 骨架 + 三处细节，点亮率约 22%）：
+
+    def draw(c, t, p):
+        sway = int(2 * math.sin(t * 2.0))
+        draw_biped(c, 64 + sway, 30, size=1.0, arms=0.4)   # 身体/头/腿/翅已摆好
+        c.ellipse(64 + sway, 40, 8, 12, False, True)       # 白肚子（挖空）
+        c.fill_polygon([(60 + sway, 22), (68 + sway, 22), (64 + sway, 27)])  # 嘴
 
     def draw(c, t, p):
         cx = 64
@@ -565,6 +611,20 @@ def _composition_issue(code: str, description: str) -> Optional[str]:
     return None
 
 
+def _needs_skeleton(description: str) -> bool:
+    """这句话描述的是不是动物/人物（该走骨架函数的题材）。"""
+    return bool(re.search(
+        r"猫|狗|虎|狮|熊|兔|鼠|狐|马|牛|羊|猪|象|鹿|猴|猿|企鹅|鸟|鸡|鸭|鹅|鱼|"
+        r"龙|恐龙|人|男孩|女孩|宝宝|公主|忍者|超人|机器人|骑士",
+        description))
+
+
+def _uses_skeleton(code: str) -> bool:
+    """这段代码有没有调用骨架函数。"""
+    return any(k in code for k in ("draw_quadruped", "draw_biped",
+                                   "draw_bird", "draw_fish"))
+
+
 def code_for(description: str, use_cache: bool = True,
              verbose: bool = True) -> str:
     """拿到一段能用的代码：先查缓存，再问 LLM，最后验证一遍。"""
@@ -606,6 +666,25 @@ def code_for(description: str, use_cache: bool = True,
                 "LLM 写出的代码没能通过检查：%s（重写也失败：%s）\n\n--- 代码 ---\n%s"
                 % (first_error, e2, code)
             ) from None
+
+    # 骨架体检：动物/人物题材如果没调用骨架函数，几乎一定糊成一团 → 明确要求重画一版
+    if _needs_skeleton(description) and not _uses_skeleton(code):
+        if verbose:
+            print("[agent] 这一版没走骨架函数，要求重画……")
+        try:
+            retry = ask_llm_for_code(
+                "用骨架函数画：" + description
+                + "\n\n【硬性要求】第一行就调用 draw_quadruped / draw_biped / "
+                  "draw_bird / draw_fish 之一（例：draw_biped(c, 64, 30, size=1.0)），"
+                  "然后只在这上面加细节（眼睛、嘴、脚、纹路）。"
+                  "**不要自己写躯干和腿的坐标**。只输出代码。"
+            )
+            Renderer(retry, timeout=1.0).render(0.0)
+            if _uses_skeleton(retry):
+                code = retry
+        except Exception as e:  # noqa: BLE001
+            if verbose:
+                print("[agent] 重画失败（%s），保留原版" % e)
 
     # 构图体检：不合格就带着具体问题再要一版（只重试一次，别让用户等太久）
     issue = _composition_issue(code, description)

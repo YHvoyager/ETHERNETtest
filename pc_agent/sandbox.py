@@ -128,6 +128,21 @@ def _make_globals() -> Dict[str, Any]:
     #     draw_text(c, 20, 20, "你好")               # 左对齐
     #     draw_text(c, 20, 20, "你好", center=True)  # 水平居中
     g["draw_text"] = _make_text_helper()
+
+    # 【解剖骨架】把 anatomy.py 里的骨架函数摆到顶层。
+    #
+    # 背景：让模型从零摆"躯干+头+四条腿+尾巴"的比例，实测做不到 —— 它会把
+    # 所有形状糊成一个椭圆（2026-11-17 的多轮实验）。但让它"选骨架 + 调 size +
+    # 加细节"是中 27B 能力范围内的。结构由代码保证，创意留给模型。
+    #
+    # 名字都带 draw_ 前缀，防止被模型自己的局部变量遮蔽（同 draw_text 的理由）。
+    import anatomy
+
+    g["draw_quadruped"] = anatomy.draw_quadruped
+    g["draw_biped"] = anatomy.draw_biped
+    g["draw_bird"] = anatomy.draw_bird
+    g["draw_fish"] = anatomy.draw_fish
+    g["add_stripes"] = anatomy.add_stripes
     return g
 
 

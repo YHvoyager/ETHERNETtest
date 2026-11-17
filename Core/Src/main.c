@@ -187,11 +187,13 @@ int main(void)
   }
 
   OLED_ShowFrameBlocking();
-  printf("[OLED] boot screen drawn (BaudDance driver, I2C2 PH4/PH5)\r\n");
+  printf("[OLED] boot screen drawn (8080 parallel, 13 wires)\r\n");
+  printf("[UART] USART1 PA9/PA10 115200-8-N-1 = onboard USB_232 (CH340)\r\n");
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+  uint32_t hb_last = HAL_GetTick();
   while (1)
   {
     /* USER CODE END WHILE */
@@ -207,6 +209,16 @@ int main(void)
      * 剩下的 7 页靠这里一句一句喂完。少了这一句，整屏只会送出第一页，
      * 屏上会是"第一行对、下面全乱"。 */
     OLED_FlushPoll();
+
+    /* 心跳：每 5 秒一行，串口/终端靠它就能认出"这块板子到底在哪个 COM 上"。
+     * 20 多个字节 @115200 约 2ms，对 20fps 刷屏无影响。 */
+    if ((HAL_GetTick() - hb_last) >= 5000U)
+    {
+      hb_last = HAL_GetTick();
+      printf("[HB] tick=%lu drop=%lu\r\n",
+             (unsigned long)hb_last,
+             (unsigned long)OLED_FlushDropped());
+    }
   }
   /* USER CODE END 3 */
 }

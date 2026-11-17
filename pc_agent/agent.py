@@ -74,6 +74,7 @@ if _HERE not in sys.path:
 
 import anim          # noqa: E402
 import bitmap        # noqa: E402
+import sprites       # noqa: E402
 from canvas import Canvas   # noqa: E402
 from proto import Board, BoardError, DEFAULT_HOST, DEFAULT_PORT  # noqa: E402
 from sandbox import Renderer, SandboxError, self_test  # noqa: E402
@@ -729,6 +730,15 @@ def _make_renderer(args) -> tuple:
     render 的签名统一成 render(t, params) -> bytes，这样 play() 不用
     关心背后是内置动画还是沙箱代码。
     """
+    # 描述里是素材库画过的题材就直接用，别让模型现写（它画得丑，还慢 20 秒）。
+    # ⚠ 必须在 _resolve_code() 之前判：那一步会直接把描述丢给模型。
+    if args.text and not args.code and not args.anim:
+        name = sprites.find(" ".join(args.text))
+        if name:
+            print("[agent] 命中素材库：%s（手工画的画面，不走模型）" % name)
+            fn = anim.get(name)
+            return (lambda t, p: _render_named(fn, t, p)), "素材库 %s" % name
+
     code = _resolve_code(args)
 
     if code is not None:

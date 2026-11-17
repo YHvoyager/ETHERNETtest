@@ -38,6 +38,7 @@ import random
 from typing import Callable, Dict, List, Tuple
 
 from canvas import Canvas, HEIGHT, WIDTH
+import sprites
 
 
 # 一个动画就是这么一个函数
@@ -451,6 +452,10 @@ ANIMS: Dict[str, DrawFn] = {
     "boing": boing,
     "text": scrolling_text,
 }
+
+# 手写素材库（sprites.py）并进同一张表：对上层来说它们就是普通动画，
+# 但命中时完全不走模型 —— 详见 sprites.py 顶部说明。
+ANIMS.update(sprites.SPRITES)
 
 
 def get(name: str) -> DrawFn:

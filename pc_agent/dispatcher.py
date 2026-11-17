@@ -57,6 +57,7 @@ if _HERE not in sys.path:
 
 import agent  # noqa: E402
 import anim   # noqa: E402
+import sprites  # noqa: E402
 from proto import Board, BoardError, DEFAULT_HOST, DEFAULT_PORT  # noqa: E402
 from sandbox import SandboxError  # noqa: E402
 
@@ -525,9 +526,18 @@ def match_rules(text: str) -> RuleHit:
         m = re.search(r"(?:画|绘)\s*(?:[一这那哪]\s*[个只辆条张幅匹头棵朵群片]?"
                       r"|[个只辆条张幅匹])\s*(.+)$", s)
         what = (m.group(1).strip() if m else "").strip("，。,.!！ ")
-        # 空壳说法（画一张图 / 画个东西）不是画面描述，交给后面的层
-        if len(what) >= 2 and re.search(r"[\u4e00-\u9fffA-Za-z]", what) \
+        # 空壳说法（画一张图 / 画个东西）不是画面描述，交给后面的层。
+        # ⚠ 一个字的主语也要认（"画一只猫""画条鱼"）：素材库里猫/狗/鱼都是单词，
+        #   旧版用 len>=2 把它们全挡掉了，结果又退回让模型现画 —— 又丑又慢 20 秒。
+        short_ok = (len(what) == 1 and re.match(r"[\u4e00-\u9fff]", what)
+                    and what not in "画图线点圈字数")
+        if (len(what) >= 2 or short_ok) and re.search(r"[\u4e00-\u9fffA-Za-z]", what) \
                 and what not in ("东西", "图", "图片", "画", "画面", "什么"):
+            # 素材库里手工画过的题材优先 —— 比让 27B 现写好看太多，而且 0 延迟
+            sprite = sprites.find(what)
+            if sprite:
+                return _plan("anim", sprite, by="rule#sprite",
+                             why="素材库里有这个画面：%s（手工画的，不走模型）" % sprite)
             return _plan("draw", what, by="rule#draw",
                          why="现画一个画面：%s" % what)
         # "画"字是主语的一部分（"把眼睛画出来"）或纯空壳（"画一张图"）：

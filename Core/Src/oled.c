@@ -40,16 +40,133 @@
  * extern 只是"声明"(告诉编译器这个变量在别处定义), 不是再定义一次,
  * 所以情况A、情况B 里写这一句都不会冲突 —— 拷到任何新建工程都能直接编译。
  * =========================================================================== */
-/* ---------------------------------------------------------------------------
- * 【本工程移植改动】原版是 hi2c1，本工程的 OLED 挂在 I2C2（PH4=SCL / PH5=SDA），
- * 与板载 PCF8574（0x20，管 ETH_RESET）共用总线。工程里没有 I2C1，
- * 保留 hi2c1 会直接链接失败（undefined reference to hi2c1）。
- * 所以这里改成 hi2c2，下面 OLED_Send() 里的调用处也一并改。
- * ------------------------------------------------------------------------- */
-extern I2C_HandleTypeDef hi2c2;
+/* ===========================================================================
+ * 【本工程移植改动】I2C → 8080 并行口
+ *
+ * 原来这个驱动走 I2C2（PH4=SCL / PH5=SDA，器件地址 0x78）。现在板上插的是
+ * 正点原子的 8080 并口 OLED 模块（7/16 针排座），13 根线全部是 GPIO：
+ *
+ *   控制线（推挽输出，空闲电平高）
+ *     PA15 = RST   复位，低电平有效
+ *     PB3  = RD    读选通，本驱动只写不读，恒高
+ *     PB4  = RS    0 = 命令 / 1 = 数据
+ *     PB7  = CS    片选，低电平有效
+ *     PH8  = WR    写选通，下降沿写入，脉宽 ≥ 50ns
+ *
+ *   数据线 D0..D7
+ *     PC6  PC7  PC8  PC9  PC11  PD3  PB8  PB9
+ *
+ * 关键点：传输层被压缩成一个 OLED_Send()，它收到的仍然是「控制字节 + 负载」，
+ * 控制字节 0x00 = 后面全是命令、0x40 = 后面全是显存数据 —— 这正是 I2C 版
+ * SSD1306 的协议格式。所以 OLED_Init / OLED_SendCmd / 刷屏状态机 / 所有绘图
+ * 函数一行都不用改，只换最底下的字节输出方式。
+ *
+ * ⚠ I2C2 仍然保留：PCF8574（0x20，管 ETH_RESET）还在那条总线上，
+ *   MX_I2C2_Init() 和 OLED_I2C_Recover() 都还有用。
+ * ========================================================================= */
 
-// OLED器件地址
-#define OLED_ADDRESS 0x78
+#define OLED_CTRL_CMD   0x00U
+#define OLED_CTRL_DATA  0x40U
+
+/* 控制线一律用 BSRR 直接写：8080 是逐字节打时序，HAL_GPIO_WritePin 的函数调用
+ * 开销在这里会被放大 1000 倍。BSRR 是原子操作，低 16 位置位、高 16 位清零。 */
+#define OLED_CS_HIGH()   do { GPIOB->BSRR = (1U << 7);          } while (0)
+#define OLED_CS_LOW()    do { GPIOB->BSRR = (1U << 7)  << 16;   } while (0)
+#define OLED_RS_HIGH()   do { GPIOB->BSRR = (1U << 4);          } while (0)
+#define OLED_RS_LOW()    do { GPIOB->BSRR = (1U << 4)  << 16;   } while (0)
+#define OLED_WR_HIGH()   do { GPIOH->BSRR = (1U << 8);          } while (0)
+#define OLED_WR_LOW()    do { GPIOH->BSRR = (1U << 8)  << 16;   } while (0)
+#define OLED_RST_HIGH()  do { GPIOA->BSRR = (1U << 15);         } while (0)
+#define OLED_RST_LOW()   do { GPIOA->BSRR = (1U << 15) << 16;   } while (0)
+
+/* WR 脉宽延时：180MHz 下这 30 次空转约 0.3~0.5µs，远大于 SSD1306 要求的
+ * 50ns；整帧 1064 字节累计约 1ms，可以接受。 */
+static inline void OLED_BusDelay(void)
+{
+  for (volatile uint32_t i = 0U; i < 30U; i++)
+  {
+    __NOP();
+  }
+}
+
+/**
+ * @brief 把 8 位数据摆到并口数据总线上
+ * @note  BSRR 原子置位/清零，不需要读-改-写 ODR，也不会打断别的引脚
+ */
+static inline void OLED_DataOut(uint8_t dat)
+{
+  const uint32_t lowMask  = 0x0FU << 6;   /* PC6..PC9 = D0..D3 */
+  const uint32_t highMask = 0x03U << 8;   /* PB8,PB9  = D6,D7  */
+
+  uint32_t low  = (uint32_t)(dat & 0x0FU) << 6;
+  uint32_t high = (uint32_t)((dat >> 6) & 0x03U) << 8;
+
+  uint32_t setC = low;
+  uint32_t rstC = lowMask & ~low;
+  uint32_t setB = high;
+  uint32_t rstB = highMask & ~high;
+  uint32_t setD = 0U;
+  uint32_t rstD = 0U;
+
+  if ((dat & 0x10U) != 0U) { setC |= (1U << 11); } else { rstC |= (1U << 11); }  /* D4 -> PC11 */
+  if ((dat & 0x20U) != 0U) { setD |= (1U << 3);  } else { rstD |= (1U << 3);  }  /* D5 -> PD3  */
+
+  GPIOC->BSRR = setC | (rstC << 16);
+  GPIOB->BSRR = setB | (rstB << 16);
+  GPIOD->BSRR = setD | (rstD << 16);
+}
+
+/**
+ * @brief 往 8080 口写一个字节
+ * @param dat    数据
+ * @param isData 1 = 显存数据（RS=1），0 = 命令（RS=0）
+ */
+static inline void OLED_WriteByte(uint8_t dat, uint8_t isData)
+{
+  OLED_DataOut(dat);
+  if (isData != 0U) { OLED_RS_HIGH(); } else { OLED_RS_LOW(); }
+  OLED_CS_LOW();
+  OLED_WR_LOW();
+  OLED_BusDelay();
+  OLED_WR_HIGH();
+  OLED_CS_HIGH();
+}
+
+/**
+ * @brief 配置 8080 并口用到的 13 根 GPIO，并让总线进入空闲态
+ * @note  照抄正点原子例程的电平：CS/RD/WR/RS 全高，RST 由调用者打脉冲
+ */
+static void OLED_ParallelGpioInit(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
+  __HAL_RCC_GPIOH_CLK_ENABLE();
+
+  gpio.Mode  = GPIO_MODE_OUTPUT_PP;
+  gpio.Pull  = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+
+  gpio.Pin = GPIO_PIN_15;                                                   /* RST  */
+  HAL_GPIO_Init(GPIOA, &gpio);
+  gpio.Pin = GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9; /* RD RS CS D6 D7 */
+  HAL_GPIO_Init(GPIOB, &gpio);
+  gpio.Pin = GPIO_PIN_6 | GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_11; /* D0..D3 D4 */
+  HAL_GPIO_Init(GPIOC, &gpio);
+  gpio.Pin = GPIO_PIN_3;                                                    /* D5   */
+  HAL_GPIO_Init(GPIOD, &gpio);
+  gpio.Pin = GPIO_PIN_8;                                                    /* WR   */
+  HAL_GPIO_Init(GPIOH, &gpio);
+
+  OLED_CS_HIGH();
+  OLED_RS_HIGH();
+  OLED_WR_HIGH();
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);   /* RD 恒高（只写不读） */
+  OLED_RST_HIGH();
+}
 
 // OLED参数
 #define OLED_PAGE 8            // OLED页数
@@ -76,17 +193,9 @@ static uint8_t  s_flush_page    = 0U;
  * 不再是"被丢掉的帧"——那些帧的内容仍在 OLED_GRAM 里，只是从头又刷了一遍。
  * 这个计数现在只用来观察"发送速率是否超过刷屏速率"，不表示画面丢了内容。 */
 static uint32_t s_flush_dropped = 0U;
-static uint32_t s_flush_wait    = 0U;   /* 连续多少次看到 hi2c2 非 READY（看门狗用） */
 
 // ========================== 底层通信函数 ==========================
 
-/**
- * @brief 向OLED发送数据的函数
- * @param data 要发送的数据
- * @param len 要发送的数据长度
- * @return None
- * @note 此函数是移植本驱动时的重要函数 将本驱动库移植到其他平台时应根据实际情况修改此函数
- */
 /* 【本工程改动】把 HAL_MAX_DELAY 换成有限超时 + 失败后总线恢复
  *
  * 为什么必须改：
@@ -145,16 +254,28 @@ void OLED_I2C_Recover(void)
   MX_I2C2_Init();
 }
 
+/**
+ * @brief 向OLED发送一笔数据（8080 并口版）
+ * @param data 长度 ≥ 2：data[0] 是控制字节（0x00=命令 / 0x40=显存数据），
+ *             data[1..len-1] 是要写进 SSD1306 的内容
+ * @note  并口没有应答、没有超时、不会死锁，所以不像 I2C 版那样需要
+ *        OLED_I2C_Recover() 兜底；整帧 1064 字节约 1ms，同步发完即可。
+ */
 void OLED_Send(uint8_t *data, uint8_t len)
 {
-  /* 20ms 对 129 字节 @100kHz（约 12ms）留了足够余量，
-   * 又远小于人能察觉的卡顿。 */
-  if (HAL_I2C_Master_Transmit(&hi2c2, OLED_ADDRESS, data, len, 20U) != HAL_OK)
-  {
-    OLED_I2C_Recover();
+  uint8_t isData;
+  uint8_t i;
 
-    /* 恢复后重试一次；再失败就放弃这一笔（丢一页比卡死主循环好得多） */
-    (void)HAL_I2C_Master_Transmit(&hi2c2, OLED_ADDRESS, data, len, 20U);
+  if ((data == NULL) || (len < 2U))
+  {
+    return;
+  }
+
+  isData = (data[0] == OLED_CTRL_DATA) ? 1U : 0U;
+
+  for (i = 1U; i < len; i++)
+  {
+    OLED_WriteByte(data[i], isData);
   }
 }
 
@@ -176,6 +297,16 @@ void OLED_SendCmd(uint8_t cmd)
  */
 void OLED_Init()
 {
+  /* 【8080 并口改动】先把 13 根线配成推挽输出，再打一个硬件复位脉冲。
+   * 正点原子例程要求 RST 低 ≥ 100ms 后拉高，模块内部电荷泵才会重新就绪。
+   * 注意：cubeMX 里没配这 13 个脚也照样能亮，因为这里全配了一遍。 */
+  OLED_ParallelGpioInit();
+
+  OLED_RST_LOW();
+  HAL_Delay(100);
+  OLED_RST_HIGH();
+  HAL_Delay(100);
+
   OLED_SendCmd(0xAE); /*关闭显示 display off*/
 
   OLED_SendCmd(0x20);
@@ -329,65 +460,36 @@ void OLED_ShowFrame()
  */
 uint8_t OLED_FlushPoll(void)
 {
+  uint8_t page;
+
   if (s_flush_active == 0U)
   {
     return 0U;
   }
 
-  /* hi2c2 还在忙（可能是刷屏，也可能是 PCF8574 在跑）—— 让出，下次再来。
-   * 这一句是整个方案的关键：不在这里等，主循环才有机会跑 lwIP。 */
-  if (hi2c2.State != HAL_I2C_STATE_READY)
-  {
-    /* 【本工程改动】加看门狗。
-     *
-     * 原版这里只 return，如果 State 因为某种原因永远回不到 READY
-     * （比如 HAL 内部状态机被总线错误卡住），s_flush_active 就永远
-     * 是 1，OLED_ShowFrame() 之后每一帧都会被判成"上一帧没发完"丢掉
-     * —— 屏幕就永久定格，而且 OLED STAT 里 busy=1 但 dropped 不涨，
-     * 完全看不出问题在哪。
-     *
-     * 这里数连续多少次看到非 READY：超过 200 次（主循环约 10ms/圈，
-     * 即约 2 秒）就认定外设状态机坏了，强制清掉 s_flush_active 并
-     * 重置 I2C2，让刷屏能重新开始。宁可丢一帧，也不要永久僵死。 */
-    s_flush_wait++;
-    if (s_flush_wait > 200U)
-    {
-      s_flush_wait   = 0U;
-      s_flush_active = 0U;
-      OLED_I2C_Recover();
-      return 0U;
-    }
-    return 1U;
-  }
-  s_flush_wait = 0U;   /* 见到 READY 就清零，正常路径不会累积 */
-
-  /* 【性能关键】一次调用发**一整页**（换页命令 + 129 字节数据），
-   * 而不是"发命令"、"发数据"各占一次调用。
+  /* 【8080 并口版】一次调用把剩下的页全部发完就返回。
    *
-   * 早先是二段式状态机（一次调用只走一步），结果刷完一屏要 16 次调用。
-   * 主循环转一圈约 10ms（MX_LWIP_Process + 心跳），16 圈 = 160ms/帧，
-   * 实测正好是约 6.7fps —— 远低于 400kHz 下应有的约 40fps。
+   * 为什么不再"一次一页"？I2C 版那么做是因为一页要 2.8ms，8 页 22ms 会把
+   * lwIP 饿死，只能切成小步让主循环有机会收包。而现在整帧 1064 字节走
+   * 并口只要约 1ms —— 比主循环转一圈（约 10ms）还短，拆开反而把一帧拖成
+   * 8 圈 × 10ms = 80ms，帧率被主循环节奏卡在 12fps。
    *
-   * 现在一次调用发一页，8 次调用刷完一屏，帧率提到约 12fps 以上。
-   * 整页独占总线还有个好处：不会被 PCF8574 的访问插进来把一页切成两半。 */
+   * 所以这里整帧发完，帧率上限回到"主循环多久转一圈"，实测能到 20fps 以上，
+   * 而且不会出现"上帧前几页 + 新帧后几页"的撕裂。 */
+  for (page = s_flush_page; page < OLED_PAGE; page++)
   {
     static uint8_t pageCmd[4] = {0x00, 0xB0, 0x00, 0x10};
-    pageCmd[1] = (uint8_t)(0xB0 + s_flush_page);
+    pageCmd[1] = (uint8_t)(0xB0 + page);
     OLED_Send(pageCmd, 4);
 
-    s_flush_buf[0] = 0x40;
-    memcpy(s_flush_buf + 1, OLED_GRAM[s_flush_page], OLED_COLUMN);
+    s_flush_buf[0] = OLED_CTRL_DATA;
+    memcpy(s_flush_buf + 1, OLED_GRAM[page], OLED_COLUMN);
     OLED_Send(s_flush_buf, OLED_COLUMN + 1);
   }
 
-  s_flush_page++;
-  if (s_flush_page >= OLED_PAGE)
-  {
-    s_flush_active = 0U;
-    return 0U;
-  }
-
-  return 1U;
+  s_flush_page   = 0U;
+  s_flush_active = 0U;
+  return 0U;
 }
 
 /**

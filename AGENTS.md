@@ -436,16 +436,36 @@ typedef struct {
 > **触发心跳的行为不变**：任何来包都会更新"最近一次来包的 PC"，所以命令
 > 发过一次之后，心跳仍会每秒推给那台 PC。
 
-### 3.9 `oled.c` / `font.c` —— OLED 驱动（波特律动，第三方）
+### 3.9 `oled.c` / `font.c` —— OLED 驱动（波特律动，第三方 + 8080 并口移植）
 
 **驱动来源**：波特律动（BaudDance）`oled.c` / `oled.h` / `font.c` / `font.h`，
 用户提供的第三方代码，**不是自己写的**。此前自己写过一版 `ssd1306.c`，
 已废弃删除（见 §10 变更日志）。
 
-**接线**：SSD1306 128×64 挂在**已有的 I2C2**（`PH4`=SCL / `PH5`=SDA），
-7 位地址 `0x3C`（写到驱动的 8 位形式是 `0x78`）。I2C2 上同时挂着 PCF8574
-（`0x20`，管 ETH_RESET）—— **地址不冲突可共存**，但两个上拉并联会让等效
-阻值偏低。
+**接线（2026-11-17 起改为 8080 并口，I2C2 上不再有 OLED）**：板上插的是
+**正点原子 8080 并口 OLED 模块**（7/16 针排座），13 根线全是 GPIO，
+**CubeMX 里不需要配任何外设**：
+
+| 信号 | 引脚 | 说明 |
+|---|---|---|
+| `RST` | PA15 | 低电平复位，`OLED_Init()` 里打 100ms 低脉冲 |
+| `RD` | PB3 | 读选通，本驱动只写不读，**恒高** |
+| `RS` | PB4 | 0 = 命令，1 = 数据 |
+| `CS` | PB7 | 片选，低有效 |
+| `WR` | PH8 | 写选通，下降沿写入，脉宽 ≥ 50ns |
+| `D0..D3` | PC6 PC7 PC8 PC9 | |
+| `D4` | PC11 | |
+| `D5` | PD3 | |
+| `D6` / `D7` | PB8 / PB9 | |
+
+- 全部 `GPIO_MODE_OUTPUT_PP` / `GPIO_NOPULL` / `GPIO_SPEED_FREQ_VERY_HIGH`，
+  在 `OLED_ParallelGpioInit()` 里自己配一遍（**不依赖 CubeMX**，所以 `.ioc`
+  没改也不会黑屏）。
+- `PB3` / `PB4` / `PA15` 是 JTAG 脚，配成输出后自动脱离 JTAG，**SWD 不受影响**，
+  照常 `ST-LINK_CLI` 烧写。
+- `I2C2`（PH4/PH5）**保留**：PCF8574（`0x20`，管 ETH_RESET）还在那条总线上，
+  `MX_I2C2_Init()` 和 `OLED_I2C_Recover()` 都还有用。`OLED_I2C_Recover()`
+  实际恢复的是 I2C 总线，跟屏已经没关系了。
 
 **接口**（`Core/Inc/oled.h`，第三方原本的 API —— 以代码为准，别凭记忆）：
 
@@ -462,9 +482,10 @@ typedef struct {
 | `OLED_PrintASCIIChar` / `OLED_PrintASCIIString` | ASCII（`afont8x6` / `afont12x6` / `afont16x8` / `afont24x12`） |
 | `OLED_PrintString(x, y, str, const Font *, OLED_ColorMode)` | 中英混排，查 `font16x16`，**查不到且是 ASCII 就退化成 `font->ascii`，否则画空格** |
 
-**几何宏不在头文件里**：`OLED_ADDRESS 0x78` / `OLED_PAGE 8` / `OLED_COLUMN 128`
-都定义在 `Core/Src/oled.c` **内部**。`reg_shell.c` 因此**自写了一份本地常量**
-（`OLED_COLS_V` / `OLED_PAGES_V` / `OLED_ADDR_8BIT`）+ `extern uint8_t OLED_GRAM[8][128];`
+**几何宏不在头文件里**：`OLED_PAGE 8` / `OLED_COLUMN 128` 定义在
+`Core/Src/oled.c` **内部**。`reg_shell.c` 因此**自写了一份本地常量**
+（`OLED_COLS_V` / `OLED_PAGES_V` / `OLED_ADDR_8BIT` —— 最后这个是 I2C 时代的
+遗留，8080 版已经不用了）+ `extern uint8_t OLED_GRAM[8][128];`
 —— 这样将来升级第三方驱动不会把本文件一起弄坏。
 
 **字库分派（重要坑）**：`font.c` 里 `afont8x6`/`afont12x6`/`afont16x8`/`afont24x12`
@@ -475,9 +496,11 @@ typedef struct {
 > 所以**板子上显示不了任意中文**。要在 OLED 上显示中文，走 PC 端渲染点阵
 > + `FB` 帧通道（见 §3.11）。`OLED TXT` 命令只对 ASCII 有效。
 
-**与 CubeMX 的关系**：驱动用的是全局 `hi2c2`（`Core/Src/i2c.c` 里定义），
-所以 `MX_I2C2_Init()` 必须已经跑过 —— `main.c` 里 `OLED_Init()` 的调用点
-在 `ETH_PHY_ReleaseReset()` **之后**，理由见 §3.3。
+**与 CubeMX 的关系**：8080 版驱动**不依赖任何外设句柄**，13 根线在
+`OLED_ParallelGpioInit()` 里自己初始化，所以 `.ioc` 里有没有配这 13 个脚
+都不影响显示（配了更规范）。`main.c` 里 `OLED_Init()` 的调用点仍在
+`ETH_PHY_ReleaseReset()` **之后**，理由见 §3.3（隔离风险：让屏出问题不要
+拖垮网口）。
 
 > ⚠ **OLED 初始化放在 PHY 复位之后，是为了隔离风险**：OLED 若把 I2C2 总线
 > 拉死，`ETH_PHY_ReleaseReset()` 会失败并让 `main()` 停在 `while(1) HAL_Delay(1000)`，
@@ -489,29 +512,33 @@ typedef struct {
 > 器件在应答**。波特律动驱动完全不探测、一口气写完 30 多条命令，反而成功。
 > **探测失败只代表这一次传输没成功，不代表设备不在。**
 
-> ⚠ **`OLED_Send()` 返回 void，吞掉所有 HAL 错误**。串口不报错 ≠ 写成功。
-> 屏不亮时发 `OLED INIT` 重试，而不是去串口找错误信息。
+> ⚠ **8080 并口没有应答、没有超时，`OLED_Send()` 不可能失败**（I2C 时代那句
+> 「返回 void 吞掉所有 HAL 错误」已经作废）。屏不亮就三件事：①插的是不是
+> 8080 模块（不是 SPI 的 4/7 针）；②排线方向；③`OLED INIT` 重打一遍复位。
 
-### 3.10 OLED 刷屏是异步状态机（性能关键）
+### 3.10 OLED 刷屏：整帧同步发（8080 并口版）
 
-`OLED_ShowFrame()` **不是**阻塞发完 8 页，而是启动一个状态机，由主循环
-里的 `OLED_FlushPoll()` 一步一步推进：
+**现状（2026-11-17 起）**：`OLED_FlushPoll()` 一次把剩下的页**全部发完**
+（约 1ms）就返回，不再"一次一页"。
 
 ```
-OLED_ShowFrame()   → 置 s_flush_active=1, s_flush_page=0，发第 0 页的换页命令
-MX_LWIP_Process()  → 主循环继续跑，lwIP 不受影响
-OLED_FlushPoll()   → 发第 0 页的 129 字节数据，stage 0→1
-OLED_FlushPoll()   → 发第 1 页的换页命令，stage 1→0，page++
-...                → 8 页走完，s_flush_active=0
+OLED_ShowFrame()   → 置 s_flush_active=1, s_flush_page=0，发第 0 页
+OLED_FlushPoll()   → for page=0..7 发完全部 8 页（约 1ms），清 s_flush_active
 ```
 
-**为什么**：整屏 1024 字节 @100kHz ≈ **92ms**。阻塞发完的话
-`MX_LWIP_Process()` 有 92ms 完全停摆 —— ping 会超时、心跳间隔从 1000ms
-变成 1090ms 以上。拆成 8 步后每步约 2.8ms，lwIP 每 2.8ms 就能跑一次。
+**为什么不再拆步**：I2C 时代一页 2.8ms、整帧 22~92ms，必须拆成小步才不让
+`MX_LWIP_Process()` 饿死。8080 并口整帧 1064 字节只要约 1ms —— 比主循环转
+一圈（约 10ms）还短，再拆就是自找麻烦：一帧被摊到 8 圈 = 80ms，帧率被主
+循环节奏死死卡在 12fps。
+
+**历史（I2C 时代，别照抄）**：曾经是"一次调用推进一页"的状态机，还带
+`hi2c2.State != READY` 的看门狗。屏不在 I2C 总线上时每次传输都要耗满 20ms
+超时，`dropped` 100% 增长、屏幕全黑 —— 这正是 2026-11-17 换并口的起因。
+并口没有应答和超时，看门狗分支已整个删除。
 
 | 接口 | 语义 |
 |---|---|
-| `OLED_ShowFrame(void)` | 异步启动。**上一帧还没发完就调用 → 直接丢弃（`s_flush_dropped++`）** |
+| `OLED_ShowFrame(void)` | 启动刷屏（置 `s_flush_active=1`、`s_flush_page=0`，并立刻发第 0 页）。**上一帧还没发完就调用 → `s_flush_dropped++` 后从头重刷** |
 | `OLED_FlushPoll(void)` | 推进一步。返回 1 = 还在发，0 = 发完了。**主循环必须每轮调它** |
 | `OLED_FlushBusy(void)` | 查询是否在发 |
 | `OLED_FlushDropped(void)` | 读走并清零丢弃计数（对应 `OLED STAT` 的 `dropped=`） |
@@ -526,10 +553,11 @@ OLED_FlushPoll()   → 发第 1 页的换页命令，stage 1→0，page++
 > ⚠ **`main.c` 的 `while(1)` 里必须有 `OLED_FlushPoll();`**，少了它整屏只
 > 会送出第一页。
 
-> ⚠ **本轮仍是阻塞的 `OLED_Send()` ⟶ `HAL_I2C_Master_Transmit(..., HAL_MAX_DELAY)`，
-> 并没有真正用 DMA。** `Core/Src/dma.c` 里 CubeMX 生成的 `hdma_i2c2_tx`
-> （DMA1_Stream7 / CH7 / MEMORY_TO_PERIPH）与 `I2C2_EV_IRQHandler` 目前
-> **没有被 `oled.c` 使用**。见 §11 待办。
+> **DMA 这件事已经作废**：`Core/Src/dma.c` 里 CubeMX 生成的 `hdma_i2c2_tx`
+> （DMA1_Stream7 / CH7）与 `I2C2_EV_IRQHandler` 只对 I2C 有意义。整帧并口
+> 1ms，再用 DMA 没有收益。那几行 NVIC 保留无害（DMA 中断使能了但没人启动
+> 传输），**不要为了让 PDP 干净去动 `dma.c`**，动了就要重测 I2C2（PCF8574
+> 的 ETH_RESET 全靠它，见 §3.4 / §4.2）。
 
 **中断为什么必须补**：`Core/Src/dma.c` 的 `MX_DMA_Init()` 里补了
 `I2C2_EV_IRQn` / `I2C2_ER_IRQn` 的 NVIC（`.ioc` 只勾了 DMA1_Stream2/7，
@@ -1359,6 +1387,40 @@ clangd `.cache/`、`__pycache__/`、OS 垃圾文件，以及 **`pc_agent/dispatc
 ## 10. 变更日志
 
 > **每次改动代码后在此追加一条，最新的在最上面。**
+
+### 2026-11-17 — OLED 从 I2C 换成 8080 并口（屏终于亮了）
+
+**现象**：`python pc_agent/agent.py "一个在跑步的人"` 跑起来后屏幕**全黑**，
+`OLED STAT` 显示 `busy=1 dropped=132`（100% 丢帧），`FB?` 却 `good` 正常增长。
+
+**根因**：板上插的是**正点原子 8080 并口 OLED 模块**（实验四那套），而当时的
+`oled.c` 走的是 I2C2（PH4/PH5，地址 0x78）。屏根本不在那条总线上，
+`HAL_I2C_Master_Transmit` 每次都要耗满 20ms 超时 → 一帧 ~320ms（16 次传输）
+≫ 帧间隔 50~93ms → 全部丢弃，屏幕永远黑。**收帧统计完全正常，所以从网络上
+看不出问题**，只能从 `dropped` 增长判断。
+
+**改法（只动 `Core/Src/oled.c` 的传输层，上层一行未改）**：
+
+- 删掉 `extern hi2c2` / `OLED_ADDRESS`，换成 8080 并口实现：`OLED_DataOut()`
+  用 `BSRR` 原子写数据总线（D0–D3→PC6-PC9、D4→PC11、D5→PD3、D6/D7→PB8/PB9），
+  控制线宏 `OLED_CS/RS/WR/RST` 也走 BSRR，`OLED_BusDelay()` 约 0.3–0.5µs 保
+  WR 脉宽 ≥ 50ns。
+- `OLED_Send()` 改为逐字节 `OLED_WriteByte()`。**控制字节协议不变**
+  （`data[0]`：0x00=命令 / 0x40=数据），所以 `OLED_SendCmd`、`OLED_Init`
+  的命令序列、`OLED_ShowFrame`、所有绘图函数都不用改。
+- 新增 `OLED_ParallelGpioInit()`，在 `OLED_Init()` 开头调用，然后打
+  `RST` 低 100ms → 高 100ms 的硬件复位脉冲。**13 根线自己配，不依赖 CubeMX**。
+- `OLED_FlushPoll()` 删掉整个 `hi2c2.State != READY` 看门狗分支（并口没有应答、
+  不会死锁，留着只会误伤），并改成**一次发完 8 页**：整帧 1064 字节约 1ms，
+  比主循环转一圈还短，再拆步就把帧率卡在 12fps。
+- `I2C2` 保留（PCF8574 管 ETH_RESET 还要用），`OLED_I2C_Recover()` 保留。
+
+**实测**（`ST-LINK_CLI -c SWD UR -P build/Debug/ETHERNETtest.hex -V -Rst -Run`，
+`Application started.`）：`FB: good=703→733 bad=0`、**`OLED flush: dropped=0`
+（改造前 132）**、`busy=0`，20fps 动画正常播放、**用户确认屏幕出图了**。
+
+**教训**：`FB` 收帧统计正常≠屏幕在动。**屏不亮先查 `OLED STAT` 的 `dropped`**：
+它在涨说明「帧进得来、出不去」，问题一定在传输层，不在网络。
 
 ### 2026-10-18 — 「画一只打哈欠的猫」没听懂：draw 必须进规则层
 
@@ -2415,7 +2477,7 @@ GPIOA~GPIOK（`0x40020000`~`0x40023FFF`）与 RCC（`0x40023800`~`0x40023BFF`，
 
 | 项 | 说明 | 优先级 |
 |---|---|---|
-| **OLED 第 2 步：刷屏真正走 DMA** | 本轮已把 92ms 阻塞拆成 8×2.8ms（见 §10 与 §3.9），主循环响应性已解决，但**用的仍是阻塞 `HAL_I2C_Master_Transmit`，没上 DMA**。`hdma_i2c2_tx`=DMA1_Stream7 / CH7 / MEMORY_TO_PERIPH 已由 CubeMX 生成，`I2C2_EV_IRQHandler` 也已补上（在 `Core/Src/dma.c` / `Core/Src/stm32f4xx_it.c`），但**尚未被 `oled.c` 使用** | **高** |
+| ~~**OLED 刷屏走 I2C DMA**~~ | ✅ **作废**：2026-11-17 屏换成 8080 并口（见 §3.9），整帧 1ms 同步发完，DMA 没有收益。`hdma_i2c2_tx` 与 `I2C2_EV_IRQHandler` 留着不动 | 已作废 |
 | ~~**OLED 第 3 步：`OLED BLIT` + 动眼睛动画**~~ | ✅ **已被 `FBSEQ` 通道取代**（见 §3.11 / §3.12）。帧缓冲上传（1032 字节/帧）已跑通，用户实测眼睛能动、LLM 生成的篮球动画也能显示 | 已完成 |
 | **中文动画端到端验证** | `draw_text()` 已注入沙箱、提示词已写中文章节，但**用户尚未跑过一次带中文的 LLM 动画** | **高** |
 | **`--ascii` 不指定 `-s` 时应有限时长** | `--seconds` 默认 0 表示无限播，用户在 VS Code 终端里画个不停要 Ctrl+C。应改为 `--ascii` 时默认有限时长 | 中 |
@@ -2475,12 +2537,19 @@ AF7 / PA9 / PA10 / GPIOA 时钟 / USART1 时钟全部正确。
 > `debug_uart.c` 没有包含这个头文件（`-Wmissing-prototypes` 隐患）。
 > nano printf 路径不经 `__io_putchar`，所以它**不会**导致无输出。
 
-### 13.3 Windows 网络栈的干扰（顺带记录）
+### 13.3 Windows 网络栈的干扰（2026-11-17 更正：原结论是错的）
 
-排查同期发现本机 `ping 192.168.1.30` 报
-`PING: transmit failed. General failure.`，连 ping 自己 `192.168.1.100` 也一样，
-`arp -a` 里对应网卡没有动态邻居条目 —— **这是 PC 侧网络栈坏了，不是板子**。
-遇到这种"连自己都 ping 不通"，先 `netsh winsock reset` 再重启，不要动固件。
+~~排查同期发现本机 `ping 192.168.1.30` 报 `PING: transmit failed. General failure.`，
+连 ping 自己都这样 —— 这是 PC 侧网络栈坏了，先 `netsh winsock reset` 再重启。~~
+
+**更正**：那不是网络栈坏了，是**当时跑命令的 DSH 沙箱（workspace-write）禁了
+raw socket（ICMP）**。同一个 `ping` 换成 `danger-full-access` 跑立刻正常
+（`ping 127.0.0.1` 2/2 通，`ping 192.168.1.30` 3/4 通，首包超时只是 ARP）。
+**本机网络一直是好的，不要因为 `General failure` 就 reset winsock 或重启电脑。**
+
+> 判据：如果 `ping 127.0.0.1` 也失败，**先怀疑执行环境的 socket 权限**，
+> 再怀疑网卡。要绕开 ICMP 限制就直接用 UDP 测（本项目 `UDP 8080` 发 `ping`
+> 应该回 `PONG tick=…`，这是最可靠的一条链路判据）。
 
 > ⚠ 沙箱/受限权限下 `Get-PnpDevice` / `Get-NetIPAddress` / `Get-NetAdapter` /
 > `Get-NetRoute` / `Get-CimInstance` 会**静默返回空**。此时改用原生命令：

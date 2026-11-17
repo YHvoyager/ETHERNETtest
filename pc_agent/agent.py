@@ -777,9 +777,12 @@ def _cmd_render(args) -> int:
     return 0
 
 
-def _save_png(frame: bytes, path: str) -> None:
+def _save_png(frame: bytes, path: str, scale: int = 4) -> None:
     """
-    把一帧存成 PNG（放大 4 倍，不然 128x64 太小看不清）。
+    把一帧存成 PNG（默认放大 4 倍，不然 128x64 太小看不清）。
+
+    scale=1 存出来就是屏上的真实观感，调图时先用它看真实效果，再用 4 倍看细节，
+    不然容易"4 倍看着还行、上板糊成一团"。
 
     故意不依赖 Pillow：手写 PNG 只需要 zlib + struct，标准库就够。
     少一个依赖，环境坏掉的概率就少一分。
@@ -787,7 +790,6 @@ def _save_png(frame: bytes, path: str) -> None:
     import struct
     import zlib
 
-    scale = 4
     w, h = 128 * scale, 64 * scale
     raw = bytearray()
     for y in range(h):

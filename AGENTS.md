@@ -1452,19 +1452,29 @@ clangd `.cache/`、`__pycache__/`、OS 垃圾文件，以及 **`pc_agent/dispatc
 本地 27B 现写的代码，整屏点亮率只有 4~11%，线条全是 1 像素，狗的头和身体甚至断开。
 **这是模型的画图上限，加提示词救不回来。**
 
-**做法**：常见题材手写一遍、逐张渲成 PNG 看过效果，命中就完全不走模型。
+**做法（第一版，已升级见下）**：常见题材手写一遍、逐张渲成 PNG 看过效果，命中就完全不走模型。
+
+**升到第二版（2026-11-17 晚，用户第二次说"画出来的真的不好看"）**：几何拼贴的天花板到了
+自己手画的上限 —— 猫是白团+四根棍子。改用**位图素材**：OpenMoji 的 black 线稿（CC BY-SA 4.0，
+https://openmoji.org）缩到 56px、按 alpha 阈值转 1-bit，再**膨胀一圈**（自发光屏上 1px 线太虚）。
+
+- 源图放在 `pc_agent/icons/<name>.png`（72x72，39 张）
+- `pc_agent/tools/build_icons.py` 生成 `pc_agent/icon_bitmaps.py`（纯 Python 数据，运行时**不需要 Pillow**）
+- 改尺寸/加粗只改脚本顶部的 `MAX_H/MAX_W/THRESHOLD/THICKEN`，然后重跑脚本
+- 新增素材：把 PNG 丢进 `icons/`、重跑脚本、在 `ALIASES` 加中文名，就这三步
+
+动画只有整体位移一类（位图改不了姿势）：`_GROUNDED` 里贴地面线；`_DRIVING`
+（车/公交/飞机/火箭）在屏内三角波来回跑；`_FLOATERS` 上下浮动；`run/walk` 是上下颠 + 左右小位移。
+
+现存 40 个图标：apple ball balloon bike bird book bus butterfly cake car cat clock
+cloud crown dog fire fish flower ghost gift guitar heart house key moon music pizza
+plane rain robot rocket run smile snow soccer star sun thumb walk + 手写的 `fan`/`cat_fish`。
 
 | 名字 | 画面 | 别名（子串命中，长优先） |
 |---|---|---|
-| `cat` | 侧身走路的猫：实心身体、四腿摆动、甩尾巴、胡须 | 猫 / 猫咪 / 小猫 |
-| `cat_fish` | 猫抓鱼：猫伸爪子、鱼从水盆里跳 | 猫抓鱼 / 猫吃鱼 / 猫钓鱼 |
-| `dog` | 站着摇尾巴的狗：垂耳、长嘴 | 狗 / 小狗 / 狗狗 |
-| `human_walk` | 走路的人 | 走路的人 / 行人 / 散步 |
-| `human_run` | 跑步的人（带速度线） | 跑步 / 奔跑 / 赛跑 / 人在跑 |
-| `fan` | 落地扇：三片叶、网罩、底座 | 风扇 / 电风扇 |
-| `heart` | 心跳爱心（按节拍缩放） | 爱心 / 心形 |
-| `fish` | 游动的鱼 + 气泡 | 鱼 / 小鱼 |
-| `house` | 小房子：屋顶、门、窗、烟囱冒烟 | 房子 / 小屋 |
+| `cat_fish` | 猫抓鱼：猫伸爪子、鱼从水盆里跳（几何拼的复合场景） | 猫抓鱼 / 猫吃鱼 / 猫钓鱼 |
+| `fan` | 落地扇：三片叶、网罩、底座（没有合适的图标） | 风扇 / 电风扇 |
+| 其余 39 个 | 见上表，全是 OpenMoji 位图 | 见 `sprites.ALIASES` |
 
 **接入点（三处，缺一不可）**：
 

@@ -73,6 +73,7 @@ class Canvas:
 
     def set(self, x: int, y: int, on: bool = True) -> "Canvas":
         """画/擦一个点。越界静默忽略（画图代码算错边界是常事，不该崩）。"""
+        x, y = _iv(x), _iv(y)
         if 0 <= x < WIDTH and 0 <= y < HEIGHT:
             idx = (y >> 3) * WIDTH + x
             bit = 1 << (y & 7)
@@ -83,12 +84,14 @@ class Canvas:
         return self
 
     def get(self, x: int, y: int) -> bool:
+        x, y = _iv(x), _iv(y)
         if 0 <= x < WIDTH and 0 <= y < HEIGHT:
             return bool((self.gfx[(y >> 3) * WIDTH + x] >> (y & 7)) & 1)
         return False
 
     def xor(self, x: int, y: int) -> "Canvas":
         """翻转一个点。做闪烁效果时不用先读。"""
+        x, y = _iv(x), _iv(y)
         if 0 <= x < WIDTH and 0 <= y < HEIGHT:
             self.gfx[(y >> 3) * WIDTH + x] ^= 1 << (y & 7)
         return self
@@ -167,6 +170,7 @@ class Canvas:
 
     def circle(self, cx, cy, r, on: bool = True, fill: bool = False) -> "Canvas":
         """圆。fill=True 是实心。"""
+        cx, cy, r = _iv(cx), _iv(cy), _iv(r)
         if r < 0:
             return self
         if fill:
@@ -194,6 +198,7 @@ class Canvas:
 
     def ellipse(self, cx, cy, rx, ry, on: bool = True, fill: bool = False) -> "Canvas":
         """椭圆。rx/ry 是半径。"""
+        cx, cy, rx, ry = _iv(cx), _iv(cy), _iv(rx), _iv(ry)
         if rx <= 0 or ry <= 0:
             return self
         if fill:
@@ -224,6 +229,7 @@ class Canvas:
     def polygon(self, pts: Sequence[Tuple[int, int]], on: bool = True,
                 fill: bool = False) -> "Canvas":
         """多边形。fill=True 用扫描线填充。"""
+        pts = [(_iv(p[0]), _iv(p[1])) for p in pts]
         if len(pts) < 2:
             return self
         if not fill:
@@ -247,6 +253,38 @@ class Canvas:
             for i in range(0, len(xs) - 1, 2):
                 self.hline(xs[i], y, xs[i + 1] - xs[i] + 1, on)
         return self
+
+    def thick_line(self, x0, y0, x1, y1, w: int = 2, on: bool = True) -> "Canvas":
+        """
+        加粗直线。128x64 屏上 1px 的线看起来又细又虚，用户会直接说"画得不好看"。
+
+        实现是沿主轴画 w 根平行 Bresenham 线（够用、不会失真，比真·miter 简单得多）。
+        """
+        x0, y0, x1, y1 = _iv(x0), _iv(y0), _iv(x1), _iv(y1)
+        w = max(1, _iv(w))
+        if w == 1:
+            return self.line(x0, y0, x1, y1, on)
+        half = w // 2
+        offsets = range(-half, w - half)
+        if abs(x1 - x0) >= abs(y1 - y0):
+            for d in offsets:
+                self.line(x0, y0 + d, x1, y1 + d, on)
+        else:
+            for d in offsets:
+                self.line(x0 + d, y0, x1 + d, y1, on)
+        return self
+
+    def ring(self, cx, cy, r, on: bool = True, thickness: int = 2) -> "Canvas":
+        """圆环（带厚度的空心圆）。画轮子、电机外壳、人物头部轮廓很有用。"""
+        cx, cy, r = _iv(cx), _iv(cy), max(0, _iv(r))
+        t = max(1, _iv(thickness))
+        for rr in range(max(0, r - t + 1), r + 1):
+            self.circle(cx, cy, rr, on)
+        return self
+
+    def fill_polygon(self, pts: Sequence[Tuple[int, int]], on: bool = True) -> "Canvas":
+        """实心多边形。名字直白一点，省得模型老忘 polygon(fill=True)。"""
+        return self.polygon(pts, on=on, fill=True)
 
     def blit(self, x: int, y: int, w: int, h: int, bits: bytes,
              on: bool = True, invert: bool = False) -> "Canvas":

@@ -62,6 +62,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from typing import Dict, List, Optional
@@ -113,13 +114,16 @@ SYSTEM_PROMPT = """你是一个为 128x64 单色 OLED 屏幕写动画的工程�
 
     c.hline(x, y, w, on=True)                水平线
     c.vline(x, y, h, on=True)                垂直线
-    c.line(x0, y0, x1, y1, on=True)          任意直线
+    c.line(x0, y0, x1, y1, on=True)          任意直线（1 像素宽）
+    c.thick_line(x0, y0, x1, y1, w=2)        加粗直线（w=2/3/4，画主体轮廓用这个）
     c.rect(x, y, w, h, on=True)              空心矩形
     c.fill_rect(x, y, w, h, on=True)         实心矩形
 
     c.circle(cx, cy, r, on=True, fill=False)         圆
+    c.ring(cx, cy, r, thickness=2)                   圆环（有厚度，画头/轮子/外壳）
     c.ellipse(cx, cy, rx, ry, on=True, fill=False)   椭圆
     c.polygon([(x,y), ...], on=True, fill=False)     多边形
+    c.fill_polygon([(x,y), ...])                     实心多边形
 
     c.text(x, y, "HELLO", on=True)           画 ASCII 文字，6x8 字体
     c.blit(x, y, w, h, bits, on=True)        贴位图
@@ -127,6 +131,22 @@ SYSTEM_PROMPT = """你是一个为 128x64 单色 OLED 屏幕写动画的工程�
     c.invert_rect(x, y, w, h)                反色一块
 
     math 可直接用 sin/cos/sqrt/pi，random 可用 randint/uniform。
+
+## 画面质量（用户会直接评价"不好看"，这几条决定成败）
+
+屏幕只有 128x64，**画得"像"比画得"细"重要得多**：
+
+1. **先定构图再画细节**：主体放在中间，高度占 40~56 像素（别只占中间 20 像素），
+   下方留 8 像素地面线，四周至少留 4 像素边距。
+2. **轮廓用 `thick_line` 或 `fill_*`，不要用 1 像素光秃秃的线**：
+   人物/物体的外形用 2~3 像素的粗线或实心块，**内部细节才用 1 像素**。
+3. **剪影优先**：能用一个实心形状表达的部位（头、身体、轮子、太阳）就用
+   `circle(fill=True)` / `fill_polygon()` 直接填实；不要用一堆细线去"勾"。
+4. **别画细碎的小东西**：小于 4x4 像素的元素在屏上就是一团噪点。
+5. **对称靠计算，不靠手写坐标**：用循环 `for i in range(n): x = cx + int(r*math.cos(...))`。
+6. **动画要有明显位移**：腿摆 ±10 像素、扇叶转 30°、物体横移 40 像素 ——
+   变化小于 3 像素用户根本看不出在动。
+7. 整屏点亮率控制在 **15%~45%**：太少显得空、太满糊成一团。
 
 ## 中文文字（重要）
 
@@ -443,6 +463,49 @@ def save_cached(description: str, code: str) -> str:
     return path
 
 
+_MOTION_WORDS = re.compile(r"动|转|跑|跳|飞|摇|摆|闪|流|飘|舞|眨|走|游|飘|落|升|吹|爆炸|烟")
+
+
+def _ink_percent(frame: bytes) -> float:
+    """这一帧点亮了多少比例（0~100）。"""
+    ones = sum(bin(b).count("1") for b in frame)
+    return ones * 100.0 / (len(frame) * 8.0)
+
+
+def _composition_issue(code: str, description: str) -> Optional[str]:
+    """
+    渲染 3 帧，量一量构图合不合格，不合格就把"要改什么"回给模型。
+
+    用户的评价是"画得不好看"，而不好看的主要成分其实可测量：
+    整屏只点亮 5% 是"空得看不出画了什么"，超过 60% 是"糊成一团"，
+    动画题材三帧几乎没差别是"根本没动"。这些不用人眼判断。
+    """
+    try:
+        r = Renderer(code, timeout=2.0)
+        f0 = r.render(0.0)
+        f1 = r.render(0.5)
+        f2 = r.render(1.0)
+    except SandboxError:
+        return None  # 编译/超时问题交给上游的编译检查报错，别在这里掩盖
+
+    ink = _ink_percent(f0)
+    if ink < 6.0:
+        return ("整屏只点亮了 %.0f%%，太空了，屏上几乎看不出画的是什么。"
+                "把主体放大到高度 40 像素以上、用实心形状或 thick_line(w=2~3) 加粗轮廓。"
+                % ink)
+    if ink > 62.0:
+        return ("整屏点亮了 %.0f%%，糊成一团。留出背景，主体不要占满全屏，"
+                "线条之间留 2 像素空隙。" % ink)
+
+    if _MOTION_WORDS.search(description):
+        moved = max(sum(1 for i in range(len(f0)) if f0[i] != f1[i]),
+                    sum(1 for i in range(len(f0)) if f0[i] != f2[i]))
+        if moved < 4:
+            return ("这是动画题材，但 0 秒和 1 秒的画面几乎没有区别（只变了 %d 个字节），"
+                    "看起来是静止的。让肢体/扇叶/物体的位移至少 8 像素。" % moved)
+    return None
+
+
 def code_for(description: str, use_cache: bool = True,
              verbose: bool = True) -> str:
     """拿到一段能用的代码：先查缓存，再问 LLM，最后验证一遍。"""
@@ -458,13 +521,52 @@ def code_for(description: str, use_cache: bool = True,
         print("[agent] 让 %s 写代码……" % cfg["model"])
     code = ask_llm_for_code(description)
 
-    # 拿到就立刻试编译 —— 晚了会发到板子上才发现是坏的
+    # 拿到就立刻试跑 —— 晚了会发到板子上才发现是坏的
     try:
         Renderer(code, timeout=1.0).render(0.0)
     except SandboxError as e:
-        raise SandboxError(
-            "LLM 写出的代码没能通过检查：%s\n\n--- 代码 ---\n%s" % (e, code)
-        ) from None
+        first_error = e
+        if verbose:
+            print("[agent] 第一版跑不起来：%s" % e)
+            print("[agent] 把报错原文回给模型，重写一版……")
+        try:
+            retry = ask_llm_for_code(
+                description
+                + "\n\n【上一版在渲染第 0 帧时报错，必须修掉再交】\n"
+                + str(e)[:400]
+            )
+            Renderer(retry, timeout=1.0).render(0.0)
+            code = retry
+        except SandboxError:
+            raise SandboxError(
+                "LLM 写出的代码没能通过检查：%s\n\n--- 代码 ---\n%s"
+                % (first_error, code)
+            ) from None
+        except Exception as e2:  # noqa: BLE001
+            raise SandboxError(
+                "LLM 写出的代码没能通过检查：%s（重写也失败：%s）\n\n--- 代码 ---\n%s"
+                % (first_error, e2, code)
+            ) from None
+
+    # 构图体检：不合格就带着具体问题再要一版（只重试一次，别让用户等太久）
+    issue = _composition_issue(code, description)
+    if issue is not None:
+        if verbose:
+            print("[agent] 这一版构图不合格：%s" % issue)
+            print("[agent] 带反馈重写一版……")
+        try:
+            retry = ask_llm_for_code(
+                description + "\n\n【上一版已判为不合格，必须按下面这条改】\n" + issue
+            )
+            Renderer(retry, timeout=1.0).render(0.0)
+            if _composition_issue(retry, description) is None:
+                code = retry
+        except SandboxError as e:
+            if verbose:
+                print("[agent] 重写的那版更差（%s），保留第一版" % e)
+        except Exception as e:  # noqa: BLE001
+            if verbose:
+                print("[agent] 重写失败（%s），保留第一版" % e)
 
     if use_cache:
         path = save_cached(description, code)

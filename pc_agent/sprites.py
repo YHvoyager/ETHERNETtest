@@ -450,6 +450,46 @@ ALIASES: Dict[str, str] = {
     "时钟": "clock", "钟表": "clock", "clock": "clock",
     "钥匙": "key", "key": "key",
     "电风扇": "fan", "风扇": "fan", "fan": "fan",
+
+    # ---- 动物 ----
+    "兔子": "rabbit", "小兔": "rabbit", "兔": "rabbit",
+    "老鼠": "mouse", "小老鼠": "mouse", "仓鼠": "hamster",
+    "狐狸": "fox", "熊": "bear", "小熊": "bear", "熊猫": "panda", "考拉": "koala",
+    "老虎": "tiger", "虎": "tiger", "狮子": "lion", "奶牛": "cow", "牛": "cow",
+    "猪": "pig", "小猪": "pig", "青蛙": "frog", "蛙": "frog",
+    "猴子": "monkey", "猴": "monkey", "鸡": "chicken", "小鸡": "chicken",
+    "企鹅": "penguin", "鸭子": "duck", "鸭": "duck", "猫头鹰": "owl",
+    "蜜蜂": "bee", "蜂": "bee", "蛇": "snake", "乌龟": "turtle", "龟": "turtle",
+    "章鱼": "octopus", "鲸鱼": "whale", "鲸": "whale", "鲨鱼": "shark",
+    "龙": "dragon", "恐龙": "trex", "霸王龙": "trex", "长颈龙": "sauropod",
+    "马": "horse", "小马": "horse", "羊": "sheep", "绵羊": "sheep",
+    "大象": "elephant", "象": "elephant", "独角兽": "unicorn",
+
+    # ---- 食物 ----
+    "香蕉": "banana", "葡萄": "grapes", "草莓": "strawberry", "西瓜": "watermelon",
+    "汉堡": "burger", "汉堡包": "burger", "薯条": "fries", "寿司": "sushi",
+    "甜甜圈": "donut", "饼干": "cookie", "啤酒": "beer",
+
+    # ---- 交通 ----
+    "轮船": "ship", "船": "ship", "火车": "train", "滑板车": "scooter",
+    "骑车的人": "cyclist", "骑行": "cyclist",
+
+    # ---- 自然 / 天气 ----
+    "闪电": "lightning", "雷电": "lightning", "彩虹": "rainbow",
+    "海浪": "wave", "波浪": "wave", "向日葵": "sunflower", "四叶草": "clover",
+    "地球": "earth",
+
+    # ---- 物品 ----
+    "灯泡": "bulb", "手机": "phone", "电脑": "laptop", "笔记本电脑": "laptop",
+    "游戏机": "gamepad", "手柄": "gamepad", "篮球": "basketball", "网球": "tennis",
+    "奖杯": "trophy", "宝石": "gem", "钻石": "gem", "锁": "lock", "锁头": "lock",
+    "包裹": "package", "快递": "package", "调色板": "palette", "工具": "tools",
+    "齿轮": "gear", "闹钟": "alarm", "邮件": "mail", "信封": "mail",
+
+    # ---- 人物 ----
+    "人": "person", "婴儿": "baby", "宝宝": "baby", "超人": "hero",
+    "忍者": "ninja", "公主": "princess", "跳舞的人": "dancer", "舞蹈": "dancer",
+    "瑜伽": "yoga", "游泳的人": "swimmer", "游泳": "swimmer",
 }
 
 

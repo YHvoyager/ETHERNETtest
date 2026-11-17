@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import socket
 import threading
+import time
 from typing import Dict, List, Optional, Sequence
 
 import bitmap
@@ -13,6 +14,12 @@ from canvas import Canvas
 
 class KnowledgePager:
     """用一个长期存在的 UDP socket 同时发帧和接收 KEY UP/DOWN。"""
+
+    # 固件只记"最后一个给发过包的 PC"（echo_service.c 的 s_peer_ip/s_peer_port），
+    # 谁最后发过包，按键事件就往谁那儿发。播完动画、串口命令、UDP 查询都会把
+    # peer 改成别的端口 —— 那个端口随请求结束就关了，于是按键事件**静默丢掉**。
+    # 所以只要还有一页字在屏上，就隔一会儿 ping 一次，把 peer 抢回来。
+    KEEPALIVE_S = 1.0
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -40,6 +47,7 @@ class KnowledgePager:
             self._sock.sendto(b"PING", self._addr)
 
     def _listen(self) -> None:
+        last_ping = 0.0
         while not self._stop.is_set():
             sock = self._sock
             if sock is None:
@@ -47,14 +55,31 @@ class KnowledgePager:
             try:
                 data, _ = sock.recvfrom(2048)
             except socket.timeout:
-                continue
+                data = None
             except OSError:
                 return
-            text = data.decode("utf-8", "replace").strip().upper()
-            if text == "KEY UP":
-                self._move(-1)
-            elif text == "KEY DOWN":
-                self._move(1)
+
+            if data is not None:
+                text = data.decode("utf-8", "replace").strip().upper()
+                if text == "KEY UP":
+                    self._move(-1)
+                elif text == "KEY DOWN":
+                    self._move(1)
+
+            # 把 peer 抢回这个 socket（见 KEEPALIVE_S 的注释）。只在屏上还有字时做，
+            # 否则会跟动画抢 peer：动画那边要读 FB? 的回包，被抢走就拿不到统计。
+            now = time.monotonic()
+            if now - last_ping >= self.KEEPALIVE_S:
+                last_ping = now
+                with self._lock:
+                    pages = bool(self._pages)
+                    sock = self._sock
+                    addr = self._addr
+                if pages and sock is not None and addr is not None:
+                    try:
+                        sock.sendto(b"PING", addr)
+                    except OSError:
+                        return
 
     def _move(self, delta: int) -> None:
         with self._lock:
@@ -92,6 +117,14 @@ class KnowledgePager:
             self._state = {"page": 0, "pages": len(self._pages)}
             self._send_page_locked()
             return {"page": 0, "pages": len(self._pages)}
+
+    def resend(self) -> bool:
+        """把当前页重新发一遍（屏被别人的帧盖住时用）。返回是否有内容可发。"""
+        with self._lock:
+            if not self._pages:
+                return False
+            self._send_page_locked()
+            return True
 
     def state(self) -> Dict[str, int]:
         with self._lock:

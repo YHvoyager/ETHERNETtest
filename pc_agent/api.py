@@ -281,6 +281,25 @@ def run_plan(plan: Dict[str, Any], host: str, port: int, timeout: float,
             out["source"] = source
             out["error"] = "知识已检索，但 OLED 显示失败：%s" % e
         return out
+    if action == "text":
+        # 静态文字：走和知识问答同一个 PAGER（PC 点阵 + 整屏帧 + 按键翻页）。
+        # ⚠ 不能落进下面的 cmd 分支去发 `OLED TXT`：那是固件自带的 **ASCII**
+        #   字库、单行、还强制大写，中文进去是乱码。
+        content = str(arg or "").strip()
+        if not content:
+            out["error"] = "没有要显示的内容"
+            return out
+        try:
+            page = PAGER.show(content, host, port)
+            out["sent"] = ["TEXT OLED PAGE 1/%d" % page["pages"]]
+            out["page"] = page
+            out["reply"] = content
+            out["source"] = "text"
+            out["ok"] = True
+        except (BoardError, RuntimeError, OSError) as e:
+            out["error"] = "文字已生成，但 OLED 显示失败：%s" % e
+        return out
+
     cmd = arg if action in ("cmd", "query") else None
     if not cmd:
         # 走到这里说明 action 是 ACTIONS 里有、但本函数没接的（将来新增的动作）。

@@ -66,7 +66,8 @@ from sandbox import SandboxError  # noqa: E402
 
 # 动作表，闭合的，不许多。前 6 个对应 agent.py 里已有的 6 种能力；
 # 最后一个是唯一一个"多条固件命令"的复合动作 —— 见下面 led_blink 的注释。
-ACTIONS = ("anim", "cmd", "knowledge", "draw", "render", "query", "led_blink")
+ACTIONS = ("anim", "cmd", "knowledge", "draw", "render", "query", "led_blink",
+           "text")
 
 # reg_shell.c 里真实存在的命令（与 Core/Src/reg_shell.c:229 的 s_help_text 一一对应）。
 # ⚠ 新增固件命令后必须回来同步，否则新命令会被当成"编出来的"拒掉。
@@ -233,7 +234,10 @@ _ANIM_WORDS = [
     (r"烟花|鞭炮|爆炸|firework", "fireworks", "烟花"),
     (r"下雨|雨滴|雨(?!天)|rain", "rain", "雨"),
     (r"弹跳|弹一弹|boing|小球|皮球", "boing", "弹跳的球"),
-    (r"滚动文字|文字|滚动|字样", "text", "滚动文字"),
+    # ⚠ 这里**只收"滚动"**：早先还写了裸 `文字|字样`，于是"显示文字 你好"被判成
+    #   播 3 秒滚动动画 —— 播完画面就空了，用户看到的就是"显示一下就没了"。
+    #   静态文字走下面的 rule#text（整屏帧 + 按键翻页，停在屏上直到下一条指令）。
+    (r"滚动文字|滚动|字样", "text", "滚动文字"),
 ]
 
 # 屏幕上什么都没了 / 坏了 —— 这是排障请求，不是"播文字动画"
@@ -550,6 +554,27 @@ def match_rules(text: str) -> RuleHit:
                 return _plan("anim", name, by="rule#anim",
                              why="内置动画：%s" % label, **extra)
 
+    # ---- 静态文字：整屏帧 + 按键翻页，停在屏上直到下一条指令 ----
+    #
+    # 与下面 `OLED TXT` 的分工（踩过坑，别合并）：
+    #   * `OLED TXT <行> <内容>` 是**固件自带 ASCII 字库**、单行 16px、强制大写 ——
+    #     中文进去是乱码，只适合英文/数字的寄存器级调试。
+    #   * 这里的 action=text 走 PC 点阵（bitmap.render_text）+ 1024 字节整屏帧，
+    #     和知识问答是同一条路，中文/多行/长句子都对，而且**不会自己消失**。
+    # 所以：带引号的、含中文的、以及"显示文字/写段字"这类说法，一律走 text。
+    if not re.search(r"滚动", low):
+        quoted_m = re.search(r"[\"\u201c\u2018'](.+?)[\"\u201d\u2019']", s)
+        says_text = re.search(r"文字|文本|字样|一行字|一段话|几个字", low)
+        if quoted_m or says_text:
+            content = quoted_m.group(1).strip() if quoted_m else ""
+            if not content:
+                m2 = re.search(r"(?:文字|文本|字样|一行字|一段话|几个字)"
+                               r"\s*(?:[:：，,、的]|\s)\s*(.+)$", s)
+                content = m2.group(1).strip(" 。.!！?？\"\u201c\u201d") if m2 else ""
+            if content:
+                return _plan("text", content, by="rule#text",
+                             why="把这段字放在屏上（按 PA0/PH2 翻页）")
+
     # ---- OLED 文本 ----
     m = re.search(r"(?:写|显示|显示|来句|打).{0,4}[\"\u201c'](.+?)[\"\u201d']", s)
     if m:
@@ -708,6 +733,9 @@ def _parse_llm_json(raw: str, text: str, log: List[str]) -> RuleHit:
         arg = text
     if action == "draw" and not (isinstance(arg, str) and arg.strip()):
         log.append("校验失败：draw 缺少画面描述")
+        return None
+    if action == "text" and not (isinstance(arg, str) and arg.strip()):
+        log.append("校验失败：text 缺少要显示的内容")
         return None
     if action == "led_blink":
         if not isinstance(arg, dict):

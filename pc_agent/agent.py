@@ -145,6 +145,7 @@ SYSTEM_PROMPT = """你是给 128x64 单色 OLED 写绘图代码的工程师。
     c.line(x0,y0,x1,y1)                      1 像素斜线
     c.thick_line(x0,y0,x1,y1,w=3)            粗线（画四肢、柄、杆）
     c.rect(x,y,w,h) / c.fill_rect(x,y,w,h)    空心 / 实心矩形
+    c.part(x,y,w,h,gap="bottom")             实心部件 + 自动内缩暗缝（画有结构的物体用它）
     c.circle(cx,cy,r)                        空心圆
     c.circle(cx,cy,r,True,True)              实心圆
     c.ring(cx,cy,r,thickness=2)              圆环
@@ -178,6 +179,15 @@ SYSTEM_PROMPT = """你是给 128x64 单色 OLED 写绘图代码的工程师。
    在 20%~30%。低于 10% 太空看不清，高于 40% 一定糊成一团。
 6. **动就得看得见**。腿摆 ±10 像素、物体横移 40 像素；变化小于 3 像素等于没动。
    运动只改 1~2 个参数（cx / 角度 / size），别让全屏每个像素都变 —— 那是噪点不是动画。
+7. **部件要"接住"，挖空要"小气"**。
+   - 相邻部件的实心区域必须**重叠 2 像素以上**（不是贴边，更不是留缝）。
+     零件散开的后果实测过：一个消防栓被画成 5 个孤立的块，屏上读成
+     "一个盒子长了一张嘴"，完全不是实物。
+   - 分层的暗缝交给 `c.part(...)`，它会给一条 1 像素缝、且**两头留 2 像素**，
+     结构仍然连着。不要自己用 `hline(...,False)` 挖满一整条边 —— 那会把主体切断。
+   - **一次挖空不许超过 20x12 像素**（240）。挖空是用来画缝、小孔（眼睛、窗、
+     出水口、格栅）的，不是用来掏空主体的。一次挖掉三四百像素，主体就变成
+     四条边的空框。想表现"内部中空"，用 2~3 个小孔，不要一个大洞。
 
 ## 陌生题材：先归类，再套配方
 
@@ -549,6 +559,46 @@ def _ink_percent(frame: bytes) -> float:
     return ones * 100.0 / (len(frame) * 8.0)
 
 
+def _ink_pixels(frame: bytes) -> int:
+    return sum(bin(b).count("1") for b in frame)
+
+
+def _blob_stats(frame: bytes):
+    """
+    (连通块个数, 最大块像素数)。4-连通。
+
+    用来区分"一整块剪影"和"零件飞了一地"。实测（2026-11-18，8 个样本）：
+        好图：最大块占亮点 71.8% ~ 100%
+        散架：36.1%
+    比"块数"可靠 —— 马有四条腿各自成块，但最大块仍占 96.8%。
+    """
+    on = set()
+    for y in range(64):
+        base, sh = (y >> 3) * 128, y & 7
+        row = frame[base:base + 128]
+        for x in range(128):
+            if (row[x] >> sh) & 1:
+                on.add((x, y))
+    seen = set()
+    sizes = []
+    for p in on:
+        if p in seen:
+            continue
+        stack, seen_ = [p], 1
+        seen.add(p)
+        while stack:
+            x, y = stack.pop()
+            for q in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if q in on and q not in seen:
+                    seen.add(q)
+                    stack.append(q)
+                    seen_ += 1
+        sizes.append(seen_)
+    if not sizes:
+        return 0, 0
+    return len(sizes), max(sizes)
+
+
 def _composition_issue(code: str, description: str) -> Optional[str]:
     """
     渲染 3 帧，量一量构图合不合格，不合格就把"要改什么"回给模型。
@@ -559,7 +609,8 @@ def _composition_issue(code: str, description: str) -> Optional[str]:
     """
     try:
         r = Renderer(code, timeout=2.0)
-        f0 = r.render(0.0)
+        c0 = r.render_canvas(0.0)
+        f0 = c0.pack()
         f1 = r.render(0.5)
         f2 = r.render(1.0)
     except SandboxError:
@@ -573,6 +624,31 @@ def _composition_issue(code: str, description: str) -> Optional[str]:
     if ink > 62.0:
         return ("整屏点亮了 %.0f%%，糊成一团。留出背景，主体不要占满全屏，"
                 "线条之间留 2 像素空隙。" % ink)
+
+    # 一次挖掉几百像素 = 把主体挖穿了，不是"在画细节"。
+    # 实测：本地模型画的消防栓 invert_rect(...,28,14)=392 像素，把 32x26 的
+    # 主体挖成四条边，屏上读成"盒子长了一张嘴"；而云端那版同题材 max_carve=0。
+    # 这条阈值在现有样本上零误报（其余 7 个样本最大 48）。
+    if c0.max_carve > 200:
+        return ("你在主体上一次挖掉了 %d 像素（占全屏 %.1f%%），把主体挖成了空框 —— "
+                "屏上会读成\"一个盒子中间有个洞\"，不是实物。"
+                "挖空只用来画 1 像素宽的缝（长度 ≤12）和 ≤4x4 的小孔"
+                "（眼睛、窗、出水口）。想把部件分出层次，用 c.part(...)，"
+                "不要用大块 invert_rect。"
+                % (c0.max_carve, c0.max_carve * 100.0 / 8192.0))
+
+    # 散架：部件没接住，各画各的。这是第二种失败模式（挖空是第一种）。
+    # 阈值 45% 取自 8 个样本的两端（好图最低 71.8%，散架 36.1%）。
+    # ⚠ 已知误判风险：烟花、星空、下雨这类"本来就该是许多小点"的题材
+    #   会被判成散架。代价只是一次重写（重写更差时保留原版），可接受。
+    n_blob, biggest = _blob_stats(f0)
+    total = _ink_pixels(f0)
+    if n_blob >= 4 and total and biggest * 100.0 / total < 45.0:
+        return ("画面散成了 %d 个互不相连的块，最大那块只占亮点的 %.0f%% —— "
+                "看起来像零件飞了一地，不是一个东西。"
+                "让相邻部件互相重叠 2 像素以上接成整体（用 c.part 画，它会自动留暗缝）；"
+                "只有眼睛、嘴、窗这类小孔允许单独存在。"
+                % (n_blob, biggest * 100.0 / total))
 
     if _MOTION_WORDS.search(description):
         moved = max(sum(1 for i in range(len(f0)) if f0[i] != f1[i]),

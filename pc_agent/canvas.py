@@ -56,11 +56,16 @@ def _iv(v) -> int:
 class Canvas:
     """一块 128x64 的单色画布。所有绘制原语都是"就地改内存"。"""
 
-    __slots__ = ("gfx",)
+    __slots__ = ("gfx", "max_carve")
 
     def __init__(self) -> None:
         # 1024 字节，一字节一列 8 像素。0 = 全灭。
         self.gfx = bytearray(FRAME_BYTES)
+        # 单次最大挖空面积（像素）。给上层质检用：一次挖掉几百像素，
+        # 通常不是"在画细节"，而是把主体挖穿了、变成空框。
+        # 实测消防栓那版 invert_rect(...,28,14)=392 像素，直接把
+        # 32x26 的主体挖成四条边，屏上读成"盒子长了一张嘴"。
+        self.max_carve = 0
 
     # ------------------------------------------------------------ 基础操作
 
@@ -70,6 +75,11 @@ class Canvas:
         for i in range(FRAME_BYTES):
             self.gfx[i] = fill
         return self
+
+    def _note_carve(self, area: int) -> None:
+        """记一笔挖空面积（只记矩形/多边形的，不记单点）。"""
+        if area > self.max_carve:
+            self.max_carve = area
 
     def set(self, x: int, y: int, on: bool = True) -> "Canvas":
         """画/擦一个点。越界静默忽略（画图代码算错边界是常事，不该崩）。"""
@@ -126,14 +136,48 @@ class Canvas:
         return self
 
     def fill_rect(self, x, y, w, h, on: bool = True) -> "Canvas":
-        """实心矩形。"""
+        """实心矩形。on=False 是挖空，会记进 max_carve 供质检。"""
         x, y, w, h = _iv(x), _iv(y), _iv(w), _iv(h)
         if w < 0:
             x, w = x + w, -w
         if h < 0:
             y, h = y + h, -h
+        if not on:
+            self._note_carve(w * h)
         for j in range(y, y + h):
             self.hline(x, j, w, on)
+        return self
+
+    def part(self, x, y, w, h, gap: str = "bottom") -> "Canvas":
+        """
+        画一个「部件」：实心矩形 + 一条**内缩**的 1 像素暗缝。
+
+        【为什么需要它】
+
+        模型画有结构的物体（消防栓、台灯、机器人）时，习惯把几个
+        fill_rect 直接摞在一起。1-bit 屏上没有颜色、没有描边、没有抗锯齿，
+        两块实心挨着就融成一块，看不出是"两个零件"。
+
+        这个函数在部件下沿挖一条缝，但**两头各留 2 像素不挖**：
+
+            c.fill_rect(x, y, w, h)          c.part(x, y, w, h)
+            ███████████████                  ███████████████
+            ███████████████                  ███████████████
+                                             ██░░░░░░░░░░░██   ← 缝两头留着
+        【为什么不挖满整条边】挖满会把上下两块切成两个独立连通块，
+        破坏"主体必须是一整块剪影"这条更重要的规则 —— 实测散成 5 块的
+        消防栓就是这个下场（被读成"盒子长了一张嘴"）。内缩 2 像素
+        既看得到台阶，又保持结构连着。
+
+        gap="top" 改挖上沿；gap="none" 等价于 fill_rect（最底下的部件用）。
+        """
+        x, y, w, h = _iv(x), _iv(y), _iv(w), _iv(h)
+        self.fill_rect(x, y, w, h, True)
+        if h > 2 and w >= 8:
+            if gap == "bottom":
+                self.hline(x + 2, y + h - 1, w - 4, False)
+            elif gap == "top":
+                self.hline(x + 2, y, w - 4, False)
         return self
 
     def line(self, x0, y0, x1, y1, on: bool = True) -> "Canvas":
@@ -329,6 +373,7 @@ class Canvas:
 
     def invert_rect(self, x, y, w, h) -> "Canvas":
         """反色一块矩形（高亮选中项、闪烁都用它）。"""
+        self._note_carve(abs(_iv(w) * _iv(h)))
         for j in range(y, y + h):
             for i in range(x, x + w):
                 if 0 <= i < WIDTH and 0 <= j < HEIGHT:

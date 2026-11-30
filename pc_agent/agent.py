@@ -827,7 +827,11 @@ def _page_to_rows(page: bytes) -> bytes:
     return bytes(out)
 
 
-_MOTION_WORDS = (
+# ⚠ 名字不能叫 _MOTION_WORDS：上面 578 行那个同名变量是**编译好的正则**，
+#   模型画的动画用它判断"这句话是不是在要动"。今天新加的这个元组覆盖了它，
+#   导致 `_MOTION_WORDS.search(...)` 报 AttributeError: 'tuple' object has no attribute 'search'
+#   —— 表现是"现画一架飞机"直接播放失败。撞名踩过一次，改名收工。
+_MOTION_RULES = (
     ("sway", ("摇晃", "摇摆", "左右", "摆")),
     ("pulse", ("闪烁", "闪一下", "呼吸灯", "闪")),
     ("bob", ("浮动", "飘", "呼吸", "上下", "动图", "动起来")),
@@ -837,7 +841,7 @@ _MOTION_WORDS = (
 
 def _motion_for(description: str) -> Optional[str]:
     """从描述里挑运动方式；没说就返回 None（由调用方决定默认值）。"""
-    for motion, words in _MOTION_WORDS:
+    for motion, words in _MOTION_RULES:
         if any(w in description for w in words):
             return motion
     return None

@@ -724,8 +724,177 @@ def _validate_code(code: str) -> None:
     Renderer(code, timeout=1.0).render(0.0)
 
 
+# ---------------------------------------------------------------------------
+# SVG 路线（默认首选）：让模型产出 SVG，再由**确定性代码**光栅化成点阵
+#
+# 【为什么换路线】让模型直接写 draw(c,t,p) 是靠不住的：它看不见输出、1.75bit 量化
+# 每次重写都抽签，128x64 又没有抗锯齿余量 —— 一个像素错位就毁造型（"冰激凌"被
+# 画成三个叠起来的圆、"人脸"被画成一个完整的人）。
+#
+# 但让模型写 **SVG** 是它擅长的：SVG 是结构化文本，几何由渲染器保证。
+# 剩下"变点阵"这一步是纯工程，交给 img2oled.py（Edge 光栅化 + 抖动 + 打包），
+# 与模型无关、可复现。
+#
+# 实测（2026-11-30，本机 27B）：写一段 SVG 只需 **14 秒**，而写 canvas 代码要 40~60 秒 ——
+# SVG 短、声明式、不需要算 Bresenham。
+#
+# 关掉这条路： set OLED_DRAW_SVG=0
+# ---------------------------------------------------------------------------
+
+_SVG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "svg")
+
+# 关键词 -> svg/ 下的文件名。命中模板就不问模型，直接光栅化（确定性、零等待）。
+_SVG_ALIASES = {
+    "冰激凌": "icecream", "冰淇淋": "icecream", "雪糕": "icecream",
+    "甜筒": "icecream", "蛋筒": "icecream",
+    "人脸": "face", "一张脸": "face", "面孔": "face", "头像": "face", "脸部": "face",
+}
+
+_SVG_PROMPT = """只输出一个 SVG 元素，不要解释，不要 markdown 代码块。
+
+约束（这块屏是 128x64 单色，1 像素就是 1 像素，没有灰阶余量）：
+- viewBox="0 0 128 64"，第一行铺 <rect width="128" height="64" fill="#000"/>
+- 主体一律 fill="#fff"；不要渐变、阴影、滤镜、文字、外部图片
+- 主体高度 40~58 像素，水平居中（中心在 x=64）
+- **部件之间必须留 1~2 像素黑缝**（让形状不重叠，或用 stroke="#000" 的线切一刀），
+  否则渲染出来会糊成一团、认不出是什么
+- 线宽至少 2 像素；关键识别特征要画得足够大
+
+要画的东西：「{description}」"""
+
+
+def _find_svg_template(description: str):
+    """按别名表或文件名找模板。返回 (名字, 路径) 或 (None, None)。"""
+    if not os.path.isdir(_SVG_DIR):
+        return None, None
+    for key, name in _SVG_ALIASES.items():
+        if key in description:
+            path = os.path.join(_SVG_DIR, name + ".svg")
+            if os.path.exists(path):
+                return name, path
+    for fname in sorted(os.listdir(_SVG_DIR)):
+        if fname.lower().endswith(".svg") and fname[:-4] in description:
+            return fname[:-4], os.path.join(_SVG_DIR, fname)
+    return None, None
+
+
+def _ask_llm_for_svg(description: str) -> Optional[str]:
+    """问模型要一段 SVG。返回 <svg>...</svg> 或 None。"""
+    text = _chat_text(
+        [{"role": "user", "content": _SVG_PROMPT.format(description=description)}],
+        temperature=0.4, max_tokens=900, timeout=_llm_timeout(180.0), what="SVG",
+    )
+    m = re.search(r"<svg.*?</svg>", text, re.S | re.I)
+    if not m:
+        return None
+    # 模型偶尔会在 SVG 里写 width/height 覆盖 viewBox，去掉更稳
+    svg = m.group(0)
+    svg = re.sub(r'\s(width|height)="[^"]*"', "", svg, count=2)
+    return svg
+
+
+def _page_to_rows(page: bytes) -> bytes:
+    """
+    SSD1306 页格式 -> Canvas.blit 要的"按行、高位在前"（XBM 风格）。
+
+    页格式：byte = gfx[(y>>3)*128 + x]，bit = y&7
+    行格式：byte = rows[y*16 + (x>>3)]，bit = 7-(x&7)
+    """
+    out = bytearray(128 * 64 // 8)
+    for y in range(64):
+        base = (y >> 3) * 128
+        sh = y & 7
+        row = y * 16
+        for x in range(128):
+            if (page[base + x] >> sh) & 1:
+                out[row + (x >> 3)] |= 1 << (7 - (x & 7))
+    return bytes(out)
+
+
+def _svg_bits_code(bits: bytes) -> str:
+    """生成一段 draw()：把预渲染好的位图 blit 上去。沙箱没有 bytes()，所以用字面量。"""
+    lit = "".join("\\x%02x" % b for b in bits)
+    return ('# 由 SVG 光栅化而来（128x64 1bit，按行 MSB）\n'
+            '_BITS = b"%s"\n\n\n'
+            'def draw(c, t, p):\n'
+            '    c.clear()\n'
+            '    c.blit(0, 0, 128, 64, _BITS)\n' % lit)
+
+
+def svg_code_for(description: str, verbose: bool = True) -> Optional[str]:
+    """
+    走 SVG 路线拿代码。返回 blit 版 draw()；任何一步不行就返回 None 让调用方兜底。
+    """
+    try:
+        import img2oled  # 同目录
+    except Exception as e:  # noqa: BLE001
+        if verbose:
+            print("[agent] img2oled 不可用（%s），走画布路径" % e)
+        return None
+
+    import tempfile
+
+    name, path = _find_svg_template(description)
+    if path:
+        with open(path, encoding="utf-8") as f:
+            svg_text = f.read()
+        if verbose:
+            print("[agent] SVG 模板命中：%s" % os.path.basename(path))
+    else:
+        if verbose:
+            cfg = _llm_config()
+            print("[agent] 让 %s 写 SVG……" % cfg["model"])
+        svg_text = _ask_llm_for_svg(description)
+        if not svg_text:
+            if verbose:
+                print("[agent] 模型没给出合法 SVG，走画布路径")
+            return None
+
+    tmp_svg = os.path.join(tempfile.gettempdir(),
+                           "oled_%s.svg" % re.sub(r"\W+", "_", description)[:24])
+    with open(tmp_svg, "w", encoding="utf-8") as f:
+        f.write(svg_text)
+    try:
+        page = img2oled.convert(tmp_svg)
+    except SystemExit as e:            # img2oled 用 SystemExit 报错
+        if verbose:
+            print("[agent] SVG 光栅化失败（%s），走画布路径" % e)
+        return None
+    except Exception as e:             # noqa: BLE001
+        if verbose:
+            print("[agent] SVG 转换异常（%s），走画布路径" % e)
+        return None
+    if verbose:
+        ink = sum(bin(b).count("1") for b in page)
+        print("[agent] SVG -> 点阵 OK（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
+    return _svg_bits_code(_page_to_rows(page))
+
+
 def code_for(description: str, use_cache: bool = True,
              verbose: bool = True) -> str:
+    """
+    拿一段能用的绘图代码。**优先走 SVG 路线**，不行再回退到让模型写画布代码。
+    """
+    if (os.environ.get("OLED_DRAW_SVG", "1") or "1") != "0":
+        # 只在"命中模板"或"这个题材还没缓存"时才走 SVG：
+        # 已缓存的画布作品（手调过、验证过）不被自动覆盖。
+        _name, _path = _find_svg_template(description)
+        if _path or (not use_cache) or load_cached(description) is None:
+            code = svg_code_for(description, verbose=verbose)
+            if code:
+                try:
+                    _validate_code(code)
+                    if use_cache:
+                        save_cached(description, code)
+                    return code
+                except SandboxError as e:
+                    if verbose:
+                        print("[agent] SVG 版渲染失败（%s），回退画布路径" % e)
+    return _code_for_canvas(description, use_cache=use_cache, verbose=verbose)
+
+
+def _code_for_canvas(description: str, use_cache: bool = True,
+                     verbose: bool = True) -> str:
     """拿到一段能用的代码：先查缓存，再问 LLM，最后验证一遍。"""
     if use_cache:
         cached = load_cached(description)

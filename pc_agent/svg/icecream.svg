@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 64" width="128" height="64">
+  <rect width="128" height="64" fill="#000"/>
+  <!-- 锥筒：比球窄、有明显的肩线，才不会和球连成一条锥 -->
+  <polygon points="50,33 78,33 64,62" fill="#fff"/>
+  <g stroke="#000" stroke-width="1" stroke-linecap="round">
+    <line x1="54" y1="38" x2="74" y2="38"/>
+    <line x1="57" y1="45" x2="71" y2="45"/>
+    <line x1="60" y1="52" x2="68" y2="52"/>
+  </g>
+  <!-- 球：比锥筒宽 8px，形成"肩" -->
+  <circle cx="64" cy="20" r="14" fill="#fff"/>
+  <!-- 球底与锥口之间留 1px 暗缝，区分两层 -->
+  <line x1="56" y1="33" x2="72" y2="33" stroke="#000" stroke-width="1"/>
+  <!-- 顶部小球（樱桃） -->
+  <circle cx="64" cy="5" r="4" fill="#fff"/>
+</svg>

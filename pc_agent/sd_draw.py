@@ -1,0 +1,221 @@
+#!/usr/bin/env python
+"""
+sd_draw.py —— 本地 Stable Diffusion 出图，直接产出 1024 字节点阵帧。
+
+【为什么是 2:1】
+OLED 是 128x64 = 2:1。以前用 512x512 方图再"等比缩进 128x64"，左右各留 32 像素黑边，
+有效像素只剩一半，线条被压细。现在直接按 **512x256（严格 2:1）** 生成，
+二值化时就是 1:1 像素映射（4x4 盒式降采样），一点都不浪费。
+
+【为什么要停引擎】
+SD 在 CPU 上跑（本机装的是 sd.cpp 的 CPU 版，CUDA 版 428MB 走 GitHub 一直断流），
+需要约 2 GB 内存，而这台机器常驻可用只有 0.8 GB（ninfer 引擎 3~4 GB + Ollama 若干）。
+所以默认流程是：停 ninfer 引擎 -> 出图 -> 转点阵 -> 把引擎拉回来。
+用 `--keep-engine` 可以跳过停/起（内存够时用）。
+
+用法：
+    python sd_draw.py "一个汉堡"                    -> 出 png + bin + h
+    python sd_draw.py "一个汉堡" --send 192.168.1.30 -> 顺便发一帧上屏
+    python sd_draw.py "一个汉堡" --seed 7 --steps 24
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+SD_DIR = r"D:\sd"
+CLI = os.path.join(SD_DIR, "sdcpu", "sd-cli.exe")
+MODEL = os.path.join(SD_DIR, "sd15-q8.gguf")
+BAT = r"D:\ninfer\start-8g.bat"
+
+# 提示词模板：**必须**是 coloring-book 硬描边风格。
+# 实测：写 "black outline icon" 出抽象色块；写 "black ink line drawing" 出铅笔素描
+# （有阴影，二值化后糊成黑块）；只有 coloring book 这套能在 1bpp 下站住。
+PROMPT = ("{subject}, coloring book page style, thick black outlines only, "
+          "no shading, white background, centered, wide composition, simple cartoon")
+NEGATIVE = ("photo, shading, grayscale, gradient, color, blurry, text, hatching, "
+            "duplicate, frame, border, multiple objects")
+
+
+def available() -> bool:
+    return os.path.exists(CLI) and os.path.exists(MODEL)
+
+
+# ---------------------------------------------------------------------------
+# 引擎让位（SD 要内存，引擎常驻 3~4 GB）
+# ---------------------------------------------------------------------------
+
+def _engine_pid():
+    """8091 上监听的进程 PID，没有就 None。
+
+    ⚠ 必须按**字节**读再容错解码：中文 Windows 的 netstat 输出是 GBK，
+    用 text=True 会抛 UnicodeDecodeError（踩过一次，表现为拿不到 PID、SD 直接跳过）。
+    """
+    try:
+        raw = subprocess.run(["netstat", "-ano"], capture_output=True, timeout=10).stdout
+    except Exception:  # noqa: BLE001
+        return None
+    text = (raw or b"").decode("utf-8", "replace")
+    if "\ufffd" in text:
+        text = (raw or b"").decode("gbk", "replace")
+    for line in text.splitlines():
+        if ":8091" in line and "LISTEN" in line.upper():
+            parts = line.split()
+            if parts:
+                return parts[-1]
+    return None
+
+
+def stop_engine(verbose=True):
+    pid = _engine_pid()
+    if not pid:
+        return False
+    subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True, timeout=15)
+    if verbose:
+        print("[sd] 引擎已停（pid %s），腾出内存给 SD" % pid)
+    time.sleep(2)
+    return True
+
+
+def start_engine(verbose=True):
+    """后台把引擎拉回来。用 cmd /c start 让它脱离本进程，别被当成子进程收走。"""
+    if _engine_pid():
+        return False
+    log = os.path.join(os.path.dirname(BAT), "logs", "run-sd-restore.log")
+    subprocess.Popen('cmd /c "%s" > "%s" 2>&1' % (BAT, log),
+                     shell=True, creationflags=0x00000008)  # DETACHED_PROCESS
+    if verbose:
+        print("[sd] 引擎已重新拉起（后台，约 10 秒就绪）")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 出图
+# ---------------------------------------------------------------------------
+
+def _to_english(subject: str) -> str:
+    """
+    中文题材先翻成英文 —— SD1.5 的文本编码器只认英文。
+
+    实测：直接把"汉堡"塞进提示词，出来是一堆花纹/两个并排的怪东西（模型把中文
+    当成了无意义 token）。翻成 "a hamburger" 后立刻正常。
+
+    翻译走本机 27B（1~2 秒）；引擎不在或翻译失败就原样返回，不阻塞出图。
+    """
+    import re
+    if re.search(r"[a-zA-Z]", subject) and not re.search(r"[\u4e00-\u9fff]", subject):
+        return subject
+    try:
+        import agent
+        txt = agent._chat_text(
+            [{"role": "user", "content":
+              "把下面的画面描述翻成简短的英文名词短语（例如：一个汉堡 -> a hamburger）。"
+              "只输出英文，不要解释，不要引号：「%s」" % subject}],
+            temperature=0.1, max_tokens=48, timeout=60.0, what="译名",
+        )
+        en = " ".join(txt.split()).strip(" .\"'，。")
+        if en and re.search(r"[a-zA-Z]{2}", en):
+            return en
+    except Exception:  # noqa: BLE001
+        pass
+    return subject
+
+
+def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
+             width: int = 512, height: int = 256, verbose: bool = True) -> str:
+    """调 sd-cli 出图。返回 out_png 路径。"""
+    if not available():
+        raise RuntimeError("sd-cli 或模型不存在：%s / %s" % (CLI, MODEL))
+    subject_en = _to_english(subject)
+    if verbose and subject_en != subject:
+        print("[sd] 提示词译名：%s -> %s" % (subject, subject_en))
+    cmd = [CLI, "-m", MODEL,
+           "-p", PROMPT.format(subject=subject_en),
+           "-n", NEGATIVE,
+           "--width", str(width), "--height", str(height),
+           "--steps", str(steps), "--cfg-scale", "8",
+           "-s", str(seed), "-t", "16", "-o", out_png]
+    t0 = time.time()
+    proc = subprocess.run(cmd, capture_output=True, timeout=900)  # 不要 text=True：sd-cli 输出含 GBK 字节，解码会崩
+    if not os.path.exists(out_png):
+        tail = (proc.stdout or b"")[-400:] + (proc.stderr or b"")[-400:]
+        raise RuntimeError("sd-cli 没出图：%s" % tail.decode("utf-8", "replace"))
+    if verbose:
+        print("[sd] 出图 %.0fs -> %s" % (time.time() - t0, out_png))
+    return out_png
+
+
+def to_frame(png: str, threshold: int = 170) -> bytes:
+    """
+    图片 -> 1024 字节页格式帧。
+
+    参数是试出来的：白底 + 反色 + 阈值 170 -> 只有黑描边被点亮，白底和留边都不亮。
+    """
+    import img2oled
+    return img2oled.convert(png, mode="graphic", threshold=threshold,
+                            invert=True, background="#ffffff", supersample=4)
+
+
+def render(subject: str, steps: int = 18, seed: int = 11,
+           keep_engine: bool = False, verbose: bool = True) -> bytes:
+    """一句话 -> 一帧。内部处理引擎让位与恢复。"""
+    # ⚠ 翻译必须在停引擎**之前**：译名要走本机 27B，引擎一停就调不到。
+    #   第一版把 stop_engine 放在前面，靠"端口还没完全关闭"侥幸成功，不可靠。
+    subject_en = _to_english(subject)
+    stopped = False
+    if not keep_engine:
+        stopped = stop_engine(verbose=verbose)
+    try:
+        tmp = os.path.join(tempfile.gettempdir(), "sd_oled.png")
+        generate(subject_en, tmp, steps=steps, seed=seed, verbose=verbose)
+        frame = to_frame(tmp)
+        if verbose:
+            ink = sum(bin(b).count("1") for b in frame)
+            print("[sd] 点阵 OK（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
+        return frame
+    finally:
+        if stopped:
+            start_engine(verbose=verbose)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="本地 SD 出图 -> 128x64 点阵")
+    ap.add_argument("subject", help="要画什么，例如「一个汉堡」")
+    ap.add_argument("-o", "--output", help="输出前缀（默认 ./sd_draw）")
+    ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--steps", type=int, default=18)
+    ap.add_argument("--threshold", type=int, default=170)
+    ap.add_argument("--keep-engine", action="store_true", help="不停引擎（内存够时用）")
+    ap.add_argument("--send", metavar="HOST", help="UDP 发一帧到板子")
+    ap.add_argument("--port", type=int, default=5000)
+    args = ap.parse_args()
+
+    prefix = args.output or "sd_draw"
+    subject_en = _to_english(args.subject)   # 同样要在停引擎之前翻译
+    stopped = False
+    if not args.keep_engine:
+        stopped = stop_engine()
+    try:
+        png = prefix + ".src.png"
+        generate(subject_en, png, steps=args.steps, seed=args.seed)
+        frame = to_frame(png, threshold=args.threshold)
+    finally:
+        if stopped:
+            start_engine()
+
+    import img2oled
+    with open(prefix + ".bin", "wb") as f:
+        f.write(frame)
+    img2oled.save_png(frame, prefix + ".png", scale=4)
+    print("%s -> %s.bin / .png（源图 %s）" % (args.subject, prefix, prefix + ".src.png"))
+    if args.send:
+        img2oled.send_frame(frame, args.send, args.port)
+        print("已发送到 %s:%d" % (args.send, args.port))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

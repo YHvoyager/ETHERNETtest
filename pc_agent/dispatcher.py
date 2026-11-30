@@ -534,8 +534,11 @@ def match_rules(text: str) -> RuleHit:
         if (len(what) >= 2 or short_ok) and re.search(r"[\u4e00-\u9fffA-Za-z]", what) \
                 and what not in ("东西", "图", "图片", "画", "画面", "什么"):
             # 素材库里手工画过的题材优先 —— 比让 27B 现写好看太多，而且 0 延迟
+            # "现画 / 自己画 / 重新画" = 明确要求让模型现画，跳过素材库。
+            # 不加这条的话"现画一个汉堡"仍会命中素材库，用户看不到 SD 的效果。
+            force_new = bool(re.search(r"现画|现生成|自己画|重新画|用模型画", s))
             sprite = sprites.find(what)
-            if sprite:
+            if sprite and not force_new:
                 return _plan("anim", sprite, by="rule#sprite",
                              why="素材库里有这个画面：%s（手工画的，不走模型）" % sprite)
             return _plan("draw", what, by="rule#draw",

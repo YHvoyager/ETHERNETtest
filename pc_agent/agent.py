@@ -935,12 +935,58 @@ def spec_code_for(description: str, verbose: bool = True) -> Optional[str]:
     return _svg_bits_code(_page_to_rows(frame))
 
 
+def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
+    """
+    本地 Stable Diffusion 出图路线：真的让模型画，再二值化成点阵。
+
+    sd_draw.py 内部会"停引擎 -> 出图 -> 转点阵 -> 拉起引擎"（CPU 版要 2 GB 内存）。
+    出图约 60 秒（CPU，512x256，18 步）；CUDA 版能到 7 秒左右。
+    关掉这条路： set OLED_DRAW_SD=0
+    """
+    if (os.environ.get("OLED_DRAW_SD", "1") or "1") == "0":
+        return None
+    try:
+        import sd_draw
+    except Exception:  # noqa: BLE001
+        return None
+    if not sd_draw.available():
+        if verbose:
+            print("[agent] 没装 sd-cli 或模型，跳过 SD 路线")
+        return None
+    try:
+        frame = sd_draw.render(description, verbose=verbose)
+    except Exception as e:  # noqa: BLE001
+        if verbose:
+            print("[agent] SD 出图失败（%s），走其他路径" % e)
+        return None
+    return _svg_bits_code(_page_to_rows(frame))
+
+
+def _clean_subject(text: str) -> str:
+    """去掉"现画/自己画"这类指令词，别把它们塞进 SD 的提示词里。"""
+    return re.sub(r"^(现画|现生成|自己画|重新画|用模型画|画)\s*", "", text or "").strip() or text
+
+
 def code_for(description: str, use_cache: bool = True,
              verbose: bool = True) -> str:
     """
-    拿一段能用的绘图代码。**优先走 SVG 路线**，不行再回退到让模型写画布代码。
+    拿一段能用的绘图代码。优先级：
+      ① SVG 模板 ② 本地 SD ③ 部件清单 ④ 模型写 SVG ⑤ 模型写画布代码
     """
-    # 1) 部件清单路线：模型只选部件（约 1~2 秒、几十 token），几何由 compose.py 算。
+    description = _clean_subject(description)
+    # 1) 本地 SD 出图：真的让模型画（约 60 秒，CPU）。这是"现画"的首选。
+    sd_code = sd_code_for(description, verbose=verbose)
+    if sd_code:
+        try:
+            _validate_code(sd_code)
+            if use_cache:
+                save_cached(description, sd_code)
+            return sd_code
+        except SandboxError as e:
+            if verbose:
+                print("[agent] SD 版渲染失败（%s），继续尝试下一条路" % e)
+
+    # 2) 部件清单路线：模型只选部件（约 1~2 秒、几十 token），几何由 compose.py 算。
     #    只对堆叠类题材生效（见 _STACK_WORDS），别的题材直接跳过。
     spec_code = spec_code_for(description, verbose=verbose)
     if spec_code:

@@ -212,16 +212,21 @@ class Canvas:
                 y0 += sy
         return self
 
-    def circle(self, cx, cy, r, on: bool = True, fill: bool = False) -> "Canvas":
-        """圆。fill=True 是实心。"""
+    def circle(self, cx, cy, r, on: bool = True, fill: bool = False,
+               thickness: int = 1) -> "Canvas":
+        """圆。fill=True 是实心；thickness>1 画粗线环（1-bit 屏上 1px 线太细会碎）。
+
+        thickness=1 走原来的中点算法，逐位不变 —— 老代码的像素结果不做任何改动。
+        """
         cx, cy, r = _iv(cx), _iv(cy), _iv(r)
         if r < 0:
             return self
+        thickness = max(1, _iv(thickness))
         if fill:
             for dy in range(-r, r + 1):
                 dx = int(math.sqrt(max(0, r * r - dy * dy)))
                 self.hline(cx - dx, cy + dy, 2 * dx + 1, on)
-        else:
+        elif thickness == 1:
             # 中点画圆
             x, y, d = r, 0, 1 - r
             while x >= y:
@@ -238,13 +243,35 @@ class Canvas:
                 else:
                     x -= 1
                     d += 2 * (y - x) + 1
+        else:
+            # 加粗环：按行求外/内半径的水平半宽，中间整段填满。
+            # 比"把中点圆再叠几层"干净 —— 后者在 45° 附近会出现空洞。
+            outer = r + thickness // 2
+            inner = max(0, outer - thickness + 1)
+            oo, ii = outer * outer, inner * inner
+            for dy in range(-outer, outer + 1):
+                dy2 = dy * dy
+                if dy2 > oo:
+                    continue
+                dx_out = int(math.isqrt(oo - dy2))
+                if dy2 < ii:
+                    dx_in = int(math.isqrt(ii - dy2))
+                    # 这一行属于环带的 x 区间是 [-dx_out,-dx_in] ∪ [dx_in,dx_out]
+                    span = dx_out - dx_in + 1
+                    if span > 0:
+                        self.hline(cx - dx_out, cy + dy, span, on)
+                        self.hline(cx + dx_in, cy + dy, span, on)
+                else:
+                    self.hline(cx - dx_out, cy + dy, 2 * dx_out + 1, on)
         return self
 
-    def ellipse(self, cx, cy, rx, ry, on: bool = True, fill: bool = False) -> "Canvas":
-        """椭圆。rx/ry 是半径。"""
+    def ellipse(self, cx, cy, rx, ry, on: bool = True, fill: bool = False,
+                thickness: int = 1) -> "Canvas":
+        """椭圆。rx/ry 是半径。thickness=1 的行为与旧版逐位相同。"""
         cx, cy, rx, ry = _iv(cx), _iv(cy), _iv(rx), _iv(ry)
         if rx <= 0 or ry <= 0:
             return self
+        thickness = max(1, _iv(thickness))
         if fill:
             for dy in range(-ry, ry + 1):
                 t = 1.0 - (dy * dy) / float(ry * ry)
@@ -252,6 +279,18 @@ class Canvas:
                     continue
                 dx = int(rx * math.sqrt(t))
                 self.hline(cx - dx, cy + dy, 2 * dx + 1, on)
+        elif thickness > 1:
+            # 归一化距离落在 [近, 远] 之间即属于环。只用来判"这个像素要不要点亮"，
+            # 不参与任何 while 循环的终止条件（float 进度会让 Bresenham 死循环，见 AGENTS §3.13）。
+            pad = (thickness * 0.5) / float(min(rx, ry))
+            near, far = 1.0 - pad, 1.0 + pad
+            ex, ey = int(rx * far) + 1, int(ry * far) + 1
+            near2, far2 = near * near, far * far
+            for dy in range(-ey, ey + 1):
+                for dx in range(-ex, ex + 1):
+                    d = (dx * dx) / float(rx * rx) + (dy * dy) / float(ry * ry)
+                    if near2 <= d <= far2:
+                        self.set(cx + dx, cy + dy, on)
         else:
             # 逐列求 y，简单可靠（椭圆求周长做参数化会有断点）
             for dx in range(-rx, rx + 1):

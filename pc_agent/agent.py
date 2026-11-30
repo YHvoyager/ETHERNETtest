@@ -148,9 +148,11 @@ SYSTEM_PROMPT = """你是给 128x64 单色 OLED 写绘图代码的工程师。
     c.part(x,y,w,h,gap="bottom")             实心部件 + 自动内缩暗缝（画有结构的物体用它）
     c.circle(cx,cy,r)                        空心圆
     c.circle(cx,cy,r,True,True)              实心圆
+    c.circle(cx,cy,r,thickness=2)            粗空心圆（轮廓要看得见时用它，别用默认 1）
     c.ring(cx,cy,r,thickness=2)              圆环
     c.ellipse(cx,cy,rx,ry)                   空心椭圆
     c.ellipse(cx,cy,rx,ry,True,True)         实心椭圆
+    c.ellipse(cx,cy,rx,ry,thickness=2)       粗空心椭圆
     c.polygon(pts) / c.fill_polygon(pts)     多边形 空心 / 实心
     c.invert_rect(x,y,w,h)                   反色
     c.text(x,y,"ABC")                        ASCII 6x8 字体
@@ -158,6 +160,10 @@ SYSTEM_PROMPT = """你是给 128x64 单色 OLED 写绘图代码的工程师。
 
 圆和椭圆的实心写法就是上面这两种：`c.circle(64,32,10,True,True)`、
 `c.ellipse(64,32,20,12,True,True)`。矩形和多边形另有 `fill_rect` / `fill_polygon`。
+
+**空心圆/椭圆要描轮廓时必须带 `thickness=2`**：默认 1 像素的环是单排像素，
+OLED 自发光时亮度不足、放大看还会碎成一串点，读成"虚线"。
+`ring(cx,cy,r,2)` 等价，但那只能画正圆，椭圆边框要用 `thickness=`。
 
 `on=False` / `fill=False` 是"挖空"：在实心块上擦出洞和纹路。
 这是 1-bit 屏上唯一能表现内部结构的办法。

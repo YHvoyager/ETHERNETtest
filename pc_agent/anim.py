@@ -62,21 +62,24 @@ def _eye(c: Canvas, cx: int, cy: int, r: int, look_x: float, look_y: float,
         c.fill_rect(cx - r, cy - 1, 2 * r, 2, True)
         return
 
-    # 眼白：空心椭圆
+    # 眼白：空心椭圆（2px 环。1px 环在 1-bit 屏上边缘会碎成点，
+    # 而且 OLED 自发光时细线亮度不足，看着"虚"）
     ry = int(r * (1.0 - blink * 0.9))
     if ry < 1:
         ry = 1
-    c.ellipse(cx, cy, r, ry, True, False)
+    c.ellipse(cx, cy, r, ry, True, False, thickness=2)
 
     # 瞳孔：负责"看向哪里"
-    pr = max(2, r // 3)
+    pr = max(3, r // 3)
     px = int(cx + look_x * (r - pr - 2))
     py = int(cy + look_y * (ry - pr - 1))
     c.circle(px, py, pr, True, True)
 
-    # 高光：一点反而让眼睛活了
-    if r >= 8:
-        c.set(px - pr // 2, py - pr // 2, False)
+    # 高光：2x2 的暗点（不是 1 像素的洞）。
+    # 旧版只挖 1 个像素，放大后读成"瞳孔缺了一角"而不是反光；
+    # 2x2 才有"点"的量感 —— 1-bit 屏上高光的最小可读单位就是 2x2。
+    if r >= 8 and pr >= 3:
+        c.invert_rect(px - pr // 2, py - pr // 2, 2, 2)
 
 
 def eyes_fast(c: Canvas, t: float, p: Dict) -> None:

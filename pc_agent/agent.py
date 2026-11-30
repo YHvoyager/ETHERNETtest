@@ -1025,16 +1025,22 @@ def code_for(description: str, use_cache: bool = True,
     """
     description = _clean_subject(description)
     # 1) 本地 SD 出图：真的让模型画（约 60 秒，CPU）。这是"现画"的首选。
-    sd_code = sd_code_for(description, verbose=verbose)
-    if sd_code:
-        try:
-            _validate_code(sd_code)
-            if use_cache:
-                save_cached(description, sd_code)
-            return sd_code
-        except SandboxError as e:
-            if verbose:
-                print("[agent] SD 版渲染失败（%s），继续尝试下一条路" % e)
+    # 只有**明确**说"现画/自己画/重新画"时才走 SD（或 OLED_DRAW_SD=always 强制）。
+    # 否则 SD 会把本该走模板/部件清单的请求全部抢走 —— 一次 50 秒，等于拖垮整个助手。
+    explicit_new = bool(re.search(r"现画|现生成|自己画|重新画|用模型画", description or ""))
+    force_sd = (os.environ.get("OLED_DRAW_SD", "") or "").lower() == "always"
+    description = _clean_subject(description)
+    if explicit_new or force_sd:
+        sd_code = sd_code_for(description, verbose=verbose)
+        if sd_code:
+            try:
+                _validate_code(sd_code)
+                if use_cache:
+                    save_cached(description, sd_code)
+                return sd_code
+            except SandboxError as e:
+                if verbose:
+                    print("[agent] SD 版渲染失败（%s），继续尝试下一条路" % e)
 
     # 2) 部件清单路线：模型只选部件（约 1~2 秒、几十 token），几何由 compose.py 算。
     #    只对堆叠类题材生效（见 _STACK_WORDS），别的题材直接跳过。

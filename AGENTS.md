@@ -1177,12 +1177,19 @@ add_stripes(c, x0, y0, x1, y1, gap=6, width=2, on=False)
 它看不见渲染结果 —— 这是"效果总是差一点"无法自我收敛的**结构性**原因。审稿必须换端点：
 
 ```
-set OLED_CRITIC_BASE_URL=https://api.xxx.com/v1     （必须支持图片输入）
-set OLED_CRITIC_API_KEY=sk-xxxx                     （本地端点可省）
-set OLED_CRITIC_MODEL=gpt-4o-mini
-set OLED_CRITIC_ROUNDS=2                            （0=关闭；不配 BASE_URL 就是关闭）
+set OLED_CRITIC_BASE_URL=http://127.0.0.1:11434/v1   （本机 Ollama，免费，推荐）
+set OLED_CRITIC_MODEL=qwen2.5vl:3b
+set OLED_CRITIC_ROUNDS=2                             （0=关闭；不配 BASE_URL 就是关闭）
+set OLED_CRITIC_MAX_IMAGES=2                         （硬上限，默认 2）
+set OLED_CRITIC_API_KEY=...                          （本地端点可省，自动填 local）
 ```
 四个变量与 `OLED_AGENT_*` **完全分离**：写代码和审稿可以是两个不同的服务。
+
+> ⚠ **成本（血泪）**：视觉模型按**图片**计费。一轮 = 一张 1152x192 拼图（约 400~500 图片
+> token）＋约 200 文字 token；`ROUNDS=2` 就是每画一次收 2 次图片调用。
+> **绝对不要把这个默认值指向旗舰多模态模型** —— 2026-11-30 首次实测时直接用了旗舰
+> （`gpt-6-astra`）跑了两轮，没先问用户单价，属于流程错误。现已加 `MAX_IMAGES` 硬上限，
+> 并在花钱前打印"模型 X，最多 N 次图片调用"。
 
 **实现**（`agent.py`）：
 - `_panels_png(frames, scale=3, gap=6)`：把 0 / 0.5 / 1 秒三帧**横向拼成一张** PNG。
@@ -2943,3 +2950,17 @@ raw socket（ICMP）**。同一个 `ping` 换成 `danger-full-access` 跑立刻�
   中文注释，cmd 按 GBK 解析直接报"不是内部或外部命令"，改成纯 ASCII。
 - 结论：闭环**能把"认不出"变成"认得出"**，代价是每轮 40~90 秒（本机 18 tok/s）与审稿端点的额外调用。
   它修不动"审美"——留白、线条顺不顺这类没有判据的东西，仍要人眼或模板。
+
+### 2026-11-30（三）— 审稿成本闸门（补上一版的流程错误）
+
+- **发生了什么**：上一版实测视觉审稿时，我把 `OLED_CRITIC_MODEL` 直接设成了用户账号里的旗舰
+  多模态 `gpt-6-astra`，跑了两轮、共 **3 次图片调用**（第一次测 1 次、第二次测 2 次，
+  每次约 1k token），**事先没有问单价**。用户当场指出"astra 很贵"。
+- 这是我的流程错误，不是技术错误：挑模型时只看"配置里标了图片输入"，没看价格，也没在花用户
+  的钱之前征求同意。写入本节，防止下一个人重犯。
+- 已加的措施：
+  1. `OLED_CRITIC_MAX_IMAGES`（默认 2）—— 与 `ROUNDS` 独立的**硬上限**，堵死"填大轮数"的风险。
+  2. `_critique_stage()` 在**花钱之前**打印：`视觉审稿启用：模型 X，最多 N 轮 = 最多 N 次图片调用`。
+  3. 默认与文档示例全部改成**本机 Ollama**（`qwen2.5vl:3b`，免费），云端只给"便宜档且自行核价"
+     的例子（`glm-4v-flash`），并把成本算式写进 `agent.py` 注释、`run_vision.bat` 和本文 §3.12.7。
+- 原则（写给自己）：**动用用户付费账户之前先问；默认永远指向免费/本地方案。**

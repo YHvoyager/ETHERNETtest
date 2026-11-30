@@ -1060,10 +1060,15 @@ def _save_png(frame: bytes, path: str, scale: int = 4) -> None:
 # 「效果总是差一点」的结构性原因：它无法自我收敛。审稿必须换成多模态模型，
 # 所以这里是**另一套**环境变量，不跟 OLED_AGENT_* 混：
 #
-#     set OLED_CRITIC_BASE_URL=https://api.xxx.com/v1
-#     set OLED_CRITIC_API_KEY=sk-xxxx
-#     set OLED_CRITIC_MODEL=gpt-4o-mini        （必须支持图片输入）
-#     set OLED_CRITIC_ROUNDS=2                  （0 = 关闭，默认 2）
+#     set OLED_CRITIC_BASE_URL=http://127.0.0.1:11434/v1   ← 推荐本机 Ollama
+#     set OLED_CRITIC_MODEL=qwen2.5vl:3b                   ← 本机视觉模型，免费
+#     set OLED_CRITIC_ROUNDS=2                             （0 = 关闭，默认 2）
+#     set OLED_CRITIC_MAX_IMAGES=2                         （硬上限，默认 2）
+#     set OLED_CRITIC_API_KEY=...                          （本地端点可省）
+#
+# ⚠ 成本：视觉模型按**图片**计费，一轮一张 1152x192 的图（约 400~500 图片 token）
+#   ＋ 约 200 文字 token，Rounds=2 就是一只画 2 次图片调用。**别默认指向旗舰
+#   多模态模型** —— 一张旗舰图的价钱能顶几十次文本调用。默认推荐本机 Ollama。
 #
 # 【为什么不敢默认打开】§3.12.6 记过：把**字符画**喂回去让模型改，兔子从
 # "有腿"退化成"一个蛋"。那次失败的原因不是"自评无用"，而是**文本模型读
@@ -1156,8 +1161,21 @@ def _critique_stage(code: str, description: str, verbose: bool = True) -> str:
         rounds = int(os.environ.get("OLED_CRITIC_ROUNDS", "2"))
     except ValueError:
         rounds = 2
+    # 硬上限：不管 ROUNDS 填多大，图片调用次数不超过 MAX_IMAGES。
+    # 加这个是因为有人（我）第一次试的时候直接拿旗舰多模态跑了两轮，
+    # 每轮一张图 —— 视觉模型按图计费，旗舰模型一张图就能顶几十次文本调用。
+    try:
+        cap = int(os.environ.get("OLED_CRITIC_MAX_IMAGES", "2"))
+    except ValueError:
+        cap = 2
+    if cap > 0:
+        rounds = min(rounds, cap)
     if rounds <= 0:
         return code
+    if verbose:
+        # 把"要花多少次图片调用"在花钱之前说出来，而不是事后解释
+        print("[agent] 视觉审稿启用：模型 %s，最多 %d 轮 = 最多 %d 次图片调用"
+              % (cfg["model"], rounds, rounds))
 
     for i in range(rounds):
         try:

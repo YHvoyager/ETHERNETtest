@@ -386,17 +386,20 @@ def _chat_url(base: str) -> str:
 
 
 def _chat_text(messages, temperature: float, max_tokens: int,
-               timeout: float, what: str) -> str:
+               timeout: float, what: str, cfg: Optional[Dict[str, str]] = None) -> str:
     """
     发一次 chat/completions，返回第一个 choice 的正文。
 
     抽出来是因为工程里现在有两条 LLM 用途（写绘图代码 / 答学科问题），
     以前各写一份 urllib 调用，错误处理已经开始分叉了。
+
+    cfg 传了就覆盖默认的 _llm_config()：视觉审稿用的是另一个端点
+    （写代码的本机 27B 没有视觉，审稿要换成多模态模型）。
     """
     import urllib.error
     import urllib.request
 
-    cfg = _llm_config()
+    cfg = cfg or _llm_config()
     url = _chat_url(cfg["base"])
     body = {
         "model": cfg["model"],
@@ -760,6 +763,10 @@ def code_for(description: str, use_cache: bool = True,
             if verbose:
                 print("[agent] 重写失败（%s），保留第一版" % e)
 
+    # 视觉审稿（可选）：把渲染出来的三帧拼图给多模态模型看，指出「不像」的具体问题。
+    # 没配 OLED_CRITIC_* 时这里是空操作，不影响原有行为。
+    code = _critique_stage(code, description, verbose)
+
     if use_cache:
         path = save_cached(description, code)
         if verbose:
@@ -968,9 +975,9 @@ def _cmd_render(args) -> int:
     return 0
 
 
-def _save_png(frame: bytes, path: str, scale: int = 4) -> None:
+def _png_bytes(frame: bytes, scale: int = 4) -> bytes:
     """
-    把一帧存成 PNG（默认放大 4 倍，不然 128x64 太小看不清）。
+    把一帧编码成 PNG 字节（默认放大 4 倍，不然 128x64 太小看不清）。
 
     scale=1 存出来就是屏上的真实观感，调图时先用它看真实效果，再用 4 倍看细节，
     不然容易"4 倍看着还行、上板糊成一团"。
@@ -991,6 +998,42 @@ def _save_png(frame: bytes, path: str, scale: int = 4) -> None:
             bit = (frame[(sy >> 3) * 128 + sx] >> (sy & 7)) & 1
             v = 255 if bit else 0
             raw += bytes((v, v, v))
+    return _png_pack(raw, w, h)
+
+
+def _panels_png(frames, scale: int = 3, gap: int = 6) -> bytes:
+    """
+    把多帧横向拼成一张 PNG —— 送给多模态模型做视觉审稿用。
+
+    为什么拼成一张而不是发三张：一次请求带三张图，便宜模型经常只看第一张；
+    拼成一张它必须"从左到右都看一遍"。白色 6 像素缝隙用来分隔三个时间点。
+    """
+    import struct  # noqa: F401  （保持与 _png_bytes 一致的依赖集合）
+    if not frames:
+        raise ValueError("_panels_png 需要至少一帧")
+    pw, ph = 128 * scale, 64 * scale
+    n = len(frames)
+    w = pw * n + gap * (n - 1)
+    h = ph
+    raw = bytearray()
+    white = b"\xff" * (gap * 3)
+    for y in range(h):
+        raw.append(0)
+        sy = y // scale
+        for i, frame in enumerate(frames):
+            if i:
+                raw += white
+            for x in range(pw):
+                sx = x // scale
+                bit = (frame[(sy >> 3) * 128 + sx] >> (sy & 7)) & 1
+                v = 255 if bit else 0
+                raw += bytes((v, v, v))
+    return _png_pack(raw, w, h)
+
+
+def _png_pack(raw: bytearray, w: int, h: int) -> bytes:
+    import struct
+    import zlib
 
     def chunk(tag: bytes, data: bytes) -> bytes:
         return (struct.pack(">I", len(data)) + tag + data
@@ -1000,9 +1043,182 @@ def _save_png(frame: bytes, path: str, scale: int = 4) -> None:
     png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
     png += chunk(b"IEND", b"")
+    return png
 
+
+def _save_png(frame: bytes, path: str, scale: int = 4) -> None:
+    """把一帧存成 PNG。编码细节见 `_png_bytes`。"""
     with open(path, "wb") as f:
-        f.write(png)
+        f.write(_png_bytes(frame, scale))
+
+
+# ---------------------------------------------------------------------------
+# 视觉审稿（B 方案：让模型"看见"自己画的东西）
+#
+# 【为什么必须单独配一个端点】写代码用的本机 27B 是纯文本模型
+# （/v1/models 里 modalities.vision=false），它看不见渲染结果 —— 这也是
+# 「效果总是差一点」的结构性原因：它无法自我收敛。审稿必须换成多模态模型，
+# 所以这里是**另一套**环境变量，不跟 OLED_AGENT_* 混：
+#
+#     set OLED_CRITIC_BASE_URL=https://api.xxx.com/v1
+#     set OLED_CRITIC_API_KEY=sk-xxxx
+#     set OLED_CRITIC_MODEL=gpt-4o-mini        （必须支持图片输入）
+#     set OLED_CRITIC_ROUNDS=2                  （0 = 关闭，默认 2）
+#
+# 【为什么不敢默认打开】§3.12.6 记过：把**字符画**喂回去让模型改，兔子从
+# "有腿"退化成"一个蛋"。那次失败的原因不是"自评无用"，而是**文本模型读
+# 字符画同样看不见**。视觉审稿是另一回事，但没配端点时必须安静跳过，
+# 不能让没配的人凭空多等两轮。
+# ---------------------------------------------------------------------------
+
+CRITIC_PROMPT = """你是 128x64 单色 OLED 点阵画的审稿人。
+
+用户要求画的是：「{description}」
+
+下面这张图是绘图代码渲染出来的**真实结果**：从左到右依次是动画的 0 秒、0.5 秒、1 秒（各 128x64 像素，放大 {scale} 倍拼接，白色竖缝是分隔线）。
+
+只做一件事：指出「看起来不像 / 结构错了」的问题，每条都要能落到可执行的改动上。
+
+严格按这个格式输出，不要客套、不要复述用户要求：
+
+1. 一句话判断：能不能一眼看出这是「{description}」？如果不像，它现在最像什么。
+2. 最多 3 条问题，每条一行，必须带具体形状或坐标，例如：
+   - 头的空心圆半径 20 太小，改成实心圆 r=13 并上移 4 像素
+   - 四条腿只画了两条，且底部没接到地面线 y=62
+   - 身体和头之间断开 3 像素，让它们重叠 2 像素
+3. 不要评价风格、配色，不要写"可以更细致"这类空话。
+4. 如果确实没有结构问题，只输出一行：NO_ISSUE"""
+
+
+def _critic_config() -> Optional[Dict[str, str]]:
+    """视觉审稿端点的配置。没配全就返回 None（调用方安静跳过）。"""
+    base = (os.environ.get("OLED_CRITIC_BASE_URL") or "").strip()
+    model = (os.environ.get("OLED_CRITIC_MODEL") or "").strip()
+    if not base or not model:
+        return None
+    key = (os.environ.get("OLED_CRITIC_API_KEY") or "").strip()
+    if not key and _is_local(base):
+        key = "local"
+    if not key:
+        return None
+    return {"key": key, "base": base.rstrip("/"), "model": model}
+
+
+def critique_code(description: str, code: str,
+                  cfg: Optional[Dict[str, str]] = None,
+                  verbose: bool = True) -> Optional[str]:
+    """
+    渲染三帧 → 拼成一张图 → 让多模态模型说"哪里不像"。
+
+    返回审稿意见原文；没有可用端点、或者连不上时返回 None（调用方保持原版）。
+    审稿失败不会中断主流程 —— 画图这件事不该被"审稿服务挂了"拖死。
+    """
+    import base64
+
+    cfg = cfg or _critic_config()
+    if cfg is None:
+        return None
+
+    try:
+        r = Renderer(code, timeout=2.0)
+        frames = [r.render(t) for t in (0.0, 0.5, 1.0)]
+    except SandboxError:
+        return None  # 跑不起来的代码，交给上游的编译检查报错
+
+    scale = 3
+    png = _panels_png(frames, scale=scale)
+    data_uri = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "text",
+             "text": CRITIC_PROMPT.format(description=description, scale=scale)},
+            {"type": "image_url", "image_url": {"url": data_uri}},
+        ],
+    }]
+    text = _chat_text(messages, temperature=0.2, max_tokens=400,
+                      timeout=_llm_timeout(90.0), what="视觉审稿", cfg=cfg)
+    return text.strip()
+
+
+def _critique_stage(code: str, description: str, verbose: bool = True) -> str:
+    """
+    视觉审稿循环：看 → 提意见 → 重写 → 再看。最多 OLED_CRITIC_ROUNDS 轮。
+
+    采纳规则与既有阶段一致：**新版本必须通过构图质检才替换旧版本**，
+    否则保留上一版（宁可不变好，也不能变差）。
+    """
+    cfg = _critic_config()
+    if cfg is None:
+        return code
+    try:
+        rounds = int(os.environ.get("OLED_CRITIC_ROUNDS", "2"))
+    except ValueError:
+        rounds = 2
+    if rounds <= 0:
+        return code
+
+    for i in range(rounds):
+        try:
+            crit = critique_code(description, code, cfg, verbose)
+        except LLMError as e:
+            if verbose:
+                print("[agent] 视觉审稿失败（%s），跳过" % e)
+            return code
+        if not crit:
+            return code
+        if crit.strip().upper().startswith("NO_ISSUE"):
+            if verbose:
+                print("[agent] 视觉审稿：无明显结构问题（第 %d 轮）" % (i + 1))
+            return code
+        if verbose:
+            print("[agent] 视觉审稿第 %d 轮意见：\n%s" % (i + 1, crit))
+
+        try:
+            retry = ask_llm_for_code(
+                description
+                + "\n\n【上一版渲染出来的实际画面被审稿人判为「不像」，按下面意见改】\n"
+                + crit[:800]
+                + "\n\n【API 提醒】实心圆 `c.circle(cx,cy,r,True,True)`，"
+                  "实心椭圆 `c.ellipse(cx,cy,rx,ry,True,True)`；没有 fill_ellipse。"
+            )
+            Renderer(retry, timeout=1.0).render(0.0)
+        except SandboxError as e:
+            # 按意见重写时模型最常犯的错是**编造 API**（fill_ellipse / fill_circle），
+            # 实测第一次就撞上了。与 code_for 处理第一版的做法一致：把报错原文回给它，
+            # 再给一次机会；同时按 §10 记录的"正面列写法比负面禁令有效"再强调一遍。
+            if verbose:
+                print("[agent] 按意见重写报错（%s），把错误回给它再试一次" % e)
+            try:
+                retry = ask_llm_for_code(
+                    description
+                    + "\n\n【审稿意见】\n" + crit[:800]
+                    + "\n\n【上一版的实际报错，必须修掉】\n" + str(e)[:300]
+                    + "\n\n【再强调一次 API】实心圆只有 `c.circle(cx,cy,r,True,True)`，"
+                      "实心椭圆只有 `c.ellipse(cx,cy,rx,ry,True,True)`；"
+                      "**不存在 fill_ellipse / fill_circle**。"
+                )
+                Renderer(retry, timeout=1.0).render(0.0)
+            except Exception as e2:  # noqa: BLE001
+                if verbose:
+                    print("[agent] 回灌报错后仍失败（%s），保留上一版" % e2)
+                return code
+        except Exception as e:  # noqa: BLE001
+            if verbose:
+                print("[agent] 按审稿意见重写失败（%s），保留上一版" % e)
+            return code
+
+        if _composition_issue(retry, description) is None:
+            code = retry
+            if verbose:
+                print("[agent] 已采纳第 %d 轮修改" % (i + 1))
+        else:
+            if verbose:
+                print("[agent] 修改版构图更差，保留上一版")
+            return code
+    return code
+
 
 
 # 常见厂商的兼容端点，--envcheck 里列出来给用户抄

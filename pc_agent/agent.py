@@ -682,6 +682,48 @@ def _uses_skeleton(code: str) -> bool:
                                    "draw_bird", "draw_fish"))
 
 
+_PHANTOM_API = {
+    "fill_ellipse": "实心椭圆是 c.ellipse(cx,cy,rx,ry,True,True)，四个标量参数，不是两个元组",
+    "fill_circle":  "实心圆是 c.circle(cx,cy,r,True,True)",
+    "fill_oval":    "没有 fill_oval，椭圆一律 c.ellipse(cx,cy,rx,ry,True,True)",
+    "draw_ellipse": "画椭圆用 c.ellipse(...)",
+    "draw_circle":  "画圆用 c.circle(...)",
+    "fill_egg":     "没有 fill_egg，用 c.ellipse(...)",
+}
+
+_API_HINT = ("\n\n【API 只能用这些】实心圆 `c.circle(cx,cy,r,True,True)`；"
+             "实心椭圆 `c.ellipse(cx,cy,rx,ry,True,True)`；粗线 `c.thick_line(x0,y0,x1,y1,w)`。"
+             "参数都是**标量**，不要传元组。")
+
+
+def _api_lint(code: str) -> Optional[str]:
+    """
+    渲染前的静态检查：这段代码有没有调用不存在的 Canvas 方法。
+
+    【为什么要在渲染前查】让渲染器去发现要多走一次完整渲染，而且它只会说
+    "'Canvas' object has no attribute 'fill_ellipse'"，不含正确写法。
+    这里直接给出"应该怎么写"，回灌给模型后一次改对的概率明显更高
+    （§3.12.6 已记录：正面列写法有效，负面禁令反而提高幻觉概率）。
+
+    实测（2026-11-30）：同一个「热气球」题材，本地模型连续两版都用了
+    `c.fill_ellipse((cx-24,10),(24,21),True,True)` —— 连参数形状都是自己编的，
+    所以提示里必须强调"参数是标量，不是元组"。
+    """
+    hits = [name for name in _PHANTOM_API if re.search(r"\b%s\s*\(" % name, code)]
+    if not hits:
+        return None
+    detail = "；".join("%s（应为 %s）" % (n, _PHANTOM_API[n]) for n in hits)
+    return "代码里用了不存在的 API：%s。%s" % (detail, _API_HINT)
+
+
+def _validate_code(code: str) -> None:
+    """静态检查 + 试渲染第 0 帧。不合法就抛 SandboxError（带可回灌的说明）。"""
+    lint = _api_lint(code)
+    if lint:
+        raise SandboxError(lint)
+    Renderer(code, timeout=1.0).render(0.0)
+
+
 def code_for(description: str, use_cache: bool = True,
              verbose: bool = True) -> str:
     """拿到一段能用的代码：先查缓存，再问 LLM，最后验证一遍。"""
@@ -699,30 +741,38 @@ def code_for(description: str, use_cache: bool = True,
 
     # 拿到就立刻试跑 —— 晚了会发到板子上才发现是坏的
     try:
-        Renderer(code, timeout=1.0).render(0.0)
+        _validate_code(code)
     except SandboxError as e:
         first_error = e
         if verbose:
             print("[agent] 第一版跑不起来：%s" % e)
-            print("[agent] 把报错原文回给模型，重写一版……")
-        try:
-            retry = ask_llm_for_code(
-                description
-                + "\n\n【上一版在渲染第 0 帧时报错，必须修掉再交】\n"
-                + str(e)[:400]
-            )
-            Renderer(retry, timeout=1.0).render(0.0)
-            code = retry
-        except SandboxError:
-            raise SandboxError(
-                "LLM 写出的代码没能通过检查：%s\n\n--- 代码 ---\n%s"
-                % (first_error, code)
-            ) from None
-        except Exception as e2:  # noqa: BLE001
-            raise SandboxError(
-                "LLM 写出的代码没能通过检查：%s（重写也失败：%s）\n\n--- 代码 ---\n%s"
-                % (first_error, e2, code)
-            ) from None
+            print("[agent] 把报错原文回给模型，重写（最多两版）……")
+        # 两次而不是一次：本地模型的幻觉 API 会**连续两版都犯**。
+        # 实测 2026-11-30「一个热气球」：两版都写 fill_ellipse，只重试一次就直接放弃了。
+        for attempt in (1, 2):
+            try:
+                retry = ask_llm_for_code(
+                    description
+                    + "\n\n【上一版在渲染第 0 帧时报错，必须修掉再交】\n"
+                    + str(e)[:400]
+                )
+                _validate_code(retry)
+                code = retry
+                break
+            except SandboxError as e2:
+                e = e2
+                if attempt == 2:
+                    raise SandboxError(
+                        "LLM 写出的代码没能通过检查：%s\n\n--- 代码 ---\n%s"
+                        % (first_error, code)
+                    ) from None
+                if verbose:
+                    print("[agent] 重写第 %d 版仍然不行：%s" % (attempt, e2))
+            except Exception as e2:  # noqa: BLE001
+                raise SandboxError(
+                    "LLM 写出的代码没能通过检查：%s（重写也失败：%s）\n\n--- 代码 ---\n%s"
+                    % (first_error, e2, code)
+                ) from None
 
     # 骨架体检：动物/人物题材如果没调用骨架函数，几乎一定糊成一团 → 明确要求重画一版
     if _needs_skeleton(description) and not _uses_skeleton(code):
@@ -736,7 +786,7 @@ def code_for(description: str, use_cache: bool = True,
                   "然后只在这上面加细节（眼睛、嘴、脚、纹路）。"
                   "**不要自己写躯干和腿的坐标**。只输出代码。"
             )
-            Renderer(retry, timeout=1.0).render(0.0)
+            _validate_code(retry)
             if _uses_skeleton(retry):
                 code = retry
         except Exception as e:  # noqa: BLE001
@@ -753,7 +803,7 @@ def code_for(description: str, use_cache: bool = True,
             retry = ask_llm_for_code(
                 description + "\n\n【上一版已判为不合格，必须按下面这条改】\n" + issue
             )
-            Renderer(retry, timeout=1.0).render(0.0)
+            _validate_code(retry)
             if _composition_issue(retry, description) is None:
                 code = retry
         except SandboxError as e:
@@ -1076,23 +1126,33 @@ def _save_png(frame: bytes, path: str, scale: int = 4) -> None:
 # 不能让没配的人凭空多等两轮。
 # ---------------------------------------------------------------------------
 
-CRITIC_PROMPT = """你是 128x64 单色 OLED 点阵画的审稿人。
+CRITIC_PROMPT = """你是画面记录员。下面这张图是 128x64 单色 OLED 屏上的实际渲染结果，
+从左到右是动画的 0 秒、0.5 秒、1 秒（各 128x64 像素，放大 {scale} 倍拼接，白色竖缝是分隔线）。
 
-用户要求画的是：「{description}」
+用 2~3 句话**只描述你看到的形状**：有哪些形状、各自大概在什么位置、彼此怎么连接。
+不要评价像不像，不要给建议，不要提用户想画什么。"""
 
-下面这张图是绘图代码渲染出来的**真实结果**：从左到右依次是动画的 0 秒、0.5 秒、1 秒（各 128x64 像素，放大 {scale} 倍拼接，白色竖缝是分隔线）。
+DIAGNOSE_PROMPT = """用户要在 128x64 单色 OLED 屏上画：「{description}」
 
-只做一件事：指出「看起来不像 / 结构错了」的问题，每条都要能落到可执行的改动上。
+一个只看到画面的人这样描述渲染结果：
+---
+{observation}
+---
 
-严格按这个格式输出，不要客套、不要复述用户要求：
+请判断这个画面能不能一眼看出是「{description}」。
 
-1. 一句话判断：能不能一眼看出这是「{description}」？如果不像，它现在最像什么。
-2. 最多 3 条问题，每条一行，必须带具体形状或坐标，例如：
-   - 头的空心圆半径 20 太小，改成实心圆 r=13 并上移 4 像素
-   - 四条腿只画了两条，且底部没接到地面线 y=62
-   - 身体和头之间断开 3 像素，让它们重叠 2 像素
-3. 不要评价风格、配色，不要写"可以更细致"这类空话。
-4. 如果确实没有结构问题，只输出一行：NO_ISSUE"""
+第 1 行**只写一个词**：OK 或 BAD。
+若写 BAD，第 2 行起最多 3 条修改，每条一行，格式为：
+    <部位>目前<现状> → 改成<具体数值>
+格式示例（只是格式，不要照抄内容）：某部位目前位置偏上 → 下移 4 像素并加宽到 16。
+
+规矩：
+- 每条必须能落到画布 API 上：c.circle / c.ellipse / c.line / c.thick_line / c.rect /
+  c.fill_rect / c.polygon / c.fill_polygon / c.part / c.hline / c.vline。
+- **不要在主体内部挖大块**：在实心形状里挖 >4x4 的洞会读成"眼睛"或"破洞"。
+  分块/纹理只能用 1 像素宽的缝（c.part 自带暗缝，或用 hline/vline 挖 1px 长条）。
+- 不要输出绘图代码，不要评价风格配色。
+- 缺关键部件、比例明显失衡、"只是一个圆加一个方块"，都算 BAD。"""
 
 
 def _critic_config() -> Optional[Dict[str, str]]:
@@ -1113,10 +1173,17 @@ def critique_code(description: str, code: str,
                   cfg: Optional[Dict[str, str]] = None,
                   verbose: bool = True) -> Optional[str]:
     """
-    渲染三帧 → 拼成一张图 → 让多模态模型说"哪里不像"。
+    两段式审稿：**视觉模型只负责看，文本模型负责判断**。
 
-    返回审稿意见原文；没有可用端点、或者连不上时返回 None（调用方保持原版）。
-    审稿失败不会中断主流程 —— 画图这件事不该被"审稿服务挂了"拖死。
+    为什么要拆开（2026-11-30 实测）：让小视觉模型（qwen2.5vl:3b）直接给"带坐标的
+    修改意见"，它会退化成机械填空 —— 三轮实测里出现过「主体不对→改成一个圆」×3、
+    以及把提示词里的示例原样复述。但让它**描述看到什么**，它相当准
+    （"两个圆形图案，每个中心有小点，周围有白色轮廓"）。
+
+    所以：VL 出"观察"，写代码的文本模型拿观察去对照意图、出判断和改法。
+    这样每一步都在各自擅长的范围内。
+
+    返回判断文本（首行 OK / BAD）；没有可用端点或渲染失败时返回 None。
     """
     import base64
 
@@ -1134,17 +1201,33 @@ def critique_code(description: str, code: str,
     png = _panels_png(frames, scale=scale)
     data_uri = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
-    messages = [{
-        "role": "user",
-        "content": [
-            {"type": "text",
-             "text": CRITIC_PROMPT.format(description=description, scale=scale)},
-            {"type": "image_url", "image_url": {"url": data_uri}},
-        ],
-    }]
-    text = _chat_text(messages, temperature=0.2, max_tokens=400,
-                      timeout=_llm_timeout(90.0), what="视觉审稿", cfg=cfg)
-    return text.strip()
+    # 第一段：眼睛。只描述，不判断。
+    observation = _chat_text(
+        [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": CRITIC_PROMPT.format(scale=scale)},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ],
+        }],
+        temperature=0.1, max_tokens=220, timeout=_llm_timeout(120.0),
+        what="画面观察", cfg=cfg,
+    ).strip()
+    if verbose and observation:
+        print("[agent] 视觉观察：%s" % observation.replace("\n", " ")[:160])
+
+    # 第二段：脑子。拿观察对照意图，出判断。
+    verdict = _chat_text(
+        [{
+            "role": "user",
+            "content": DIAGNOSE_PROMPT.format(
+                description=description, observation=observation
+            ) + "\n\n【当时画它的代码（截断）】\n" + code[:700],
+        }],
+        temperature=0.2, max_tokens=400, timeout=_llm_timeout(180.0),
+        what="结构判断",
+    )
+    return verdict.strip()
 
 
 def _critique_stage(code: str, description: str, verbose: bool = True) -> str:
@@ -1186,9 +1269,13 @@ def _critique_stage(code: str, description: str, verbose: bool = True) -> str:
             return code
         if not crit:
             return code
-        if crit.strip().upper().startswith("NO_ISSUE"):
+        # 审稿人第一行只表态 OK / BAD。OK 就收工；BAD 才拿后面的话去重写。
+        # 早期版本给的是 "NO_ISSUE" 出口，实测 3B 模型会把它当逃生门 —— 明明只是
+        # "一个圆加一个方块"也判 NO_ISSUE，一轮都没改。改成强制二选一。
+        head = crit.strip().lstrip("*#- ").upper()[:4]
+        if head.startswith("OK") or head.startswith("NO_IS") or head.startswith("GOOD"):
             if verbose:
-                print("[agent] 视觉审稿：无明显结构问题（第 %d 轮）" % (i + 1))
+                print("[agent] 视觉审稿：判为 OK（第 %d 轮）" % (i + 1))
             return code
         if verbose:
             print("[agent] 视觉审稿第 %d 轮意见：\n%s" % (i + 1, crit))
@@ -1201,7 +1288,7 @@ def _critique_stage(code: str, description: str, verbose: bool = True) -> str:
                 + "\n\n【API 提醒】实心圆 `c.circle(cx,cy,r,True,True)`，"
                   "实心椭圆 `c.ellipse(cx,cy,rx,ry,True,True)`；没有 fill_ellipse。"
             )
-            Renderer(retry, timeout=1.0).render(0.0)
+            _validate_code(retry)
         except SandboxError as e:
             # 按意见重写时模型最常犯的错是**编造 API**（fill_ellipse / fill_circle），
             # 实测第一次就撞上了。与 code_for 处理第一版的做法一致：把报错原文回给它，
@@ -1217,7 +1304,7 @@ def _critique_stage(code: str, description: str, verbose: bool = True) -> str:
                       "实心椭圆只有 `c.ellipse(cx,cy,rx,ry,True,True)`；"
                       "**不存在 fill_ellipse / fill_circle**。"
                 )
-                Renderer(retry, timeout=1.0).render(0.0)
+                _validate_code(retry)
             except Exception as e2:  # noqa: BLE001
                 if verbose:
                     print("[agent] 回灌报错后仍失败（%s），保留上一版" % e2)

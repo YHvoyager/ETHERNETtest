@@ -84,7 +84,7 @@ def rasterize(src: str, out_png: str, width: int, height: int,
         data = base64.b64encode(f.read()).decode("ascii")
 
     html = """<!doctype html><html><head><meta charset="utf-8"><style>
-html,body{margin:0;padding:0;background:%s;overflow:hidden}
+html,body{margin:0;padding:0;width:100%%;height:100%%;background:%s;overflow:hidden}
 img{width:100%%;height:100%%;object-fit:contain;display:block}
 </style></head><body><img src="data:%s;base64,%s"></body></html>""" % (
         background, mime, data)
@@ -95,7 +95,7 @@ img{width:100%%;height:100%%;object-fit:contain;display:block}
 
     cmd = [
         _edge_path(), "--headless=new", "--disable-gpu", "--hide-scrollbars",
-        "--force-device-scale-factor=1", "--default-background-color=00000000",
+        "--force-device-scale-factor=1", "--default-background-color=FF000000",
         "--window-size=%d,%d" % (width, height),
         "--screenshot=" + out_png,
         "file:///" + tmp_html.replace("\\", "/"),

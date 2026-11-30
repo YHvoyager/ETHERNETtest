@@ -3133,3 +3133,35 @@ raw socket（ICMP）**。同一个 `ping` 换成 `danger-full-access` 跑立刻�
   ② **few-shot 必须有**：只给词表时模型会把 12 个部件全抄一遍（汉堡里出现 sponge/cream/candle）。
      给两个示例后立刻正确 —— 这正是 §3.12.6「模型会照着示例抄」的正面用法。
 - 顺带记录：`_SPEC_PROMPT` 含 JSON 花括号，不能用 `.format()`（会 KeyError），改用 `%s`。
+
+### 2026-11-30（七）— 本地 SD 出图 + img2oled 两个真 bug
+
+**用户要的是"本地模型自己画"**，不是"我画模板"。所以接入了本地 Stable Diffusion（sd.cpp，CPU 版）：
+
+```
+提示词 -> sd-cli.exe（SD1.5 Q8 GGUF，448x448，16 步）-> PNG -> img2oled -> 1024 字节 -> 屏
+```
+
+- 二进制：`D:/sd/sdcpu/sd-cli.exe`（19 MB CPU 版；CUDA 版 428 MB 走 GitHub 一直断流，改用 `ghfast.top` 代理也断，最后用 CPU 版跑通）
+- 模型：`D:/sd/sd15-q8.gguf`（1.76 GB，hf-mirror）
+- 实测：448×448 / 16 步 / 16 线程 = **68 秒**；512×512 / 20 步 = 111 秒
+- 提示词关键：**`coloring book page style, thick black outlines only, no shading`**。
+  第一版用 "black outline icon" 出的是抽象橙色图标；用 "black ink line drawing" 出的是**铅笔素描**
+  （有阴影，二值化后糊成黑块）。只有 coloring-book 风格能在 1bpp 下站住。
+
+**img2oled 两个真 bug（都会让非 2:1 的图片废掉）**
+1. `html,body` 没设 `width/height:100%` → `img{height:100%}` 解析成 auto，图片按宽度铺满、
+   高度溢出，**只截到上半截**（448×448 的汉堡只看得到面包）。
+2. `--default-background-color=00000000` 让截图背景透明，解码时当白色 → 留黑边变成亮边。
+   改成 `FF000000`。
+修复后 448×448 的图能正确等比缩放并居中留黑边（实测 x=5 为 0、x=64 有内容）。
+
+**转换参数（这套最稳）**：`--background "#ffffff" --invert --threshold 175 --mode graphic`
+—— 白底反色后只有线条被点亮，黑边保持不亮。
+
+证据图：`preview/sd_burger_source_20261130.png`（SD 原图）、`sd_burger_1bit_20261130.png`（1bpp）、
+`draw_four_ways_20261130.png`（27B/7B/compose/SD 四路对比）。
+
+**约束（必须知道）**：SD 在 CPU 上跑要吃约 2 GB 内存，而本机常驻可用只有 0.8 GB ——
+必须先 `ollama stop` 并停掉 ninfer 引擎（否则报 `RAM graph capacity exceeded`）。
+跑完引擎由 watchdog 自动拉回。想做成一键，需要一个"停引擎→出图→起引擎"的编排脚本。

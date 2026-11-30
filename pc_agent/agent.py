@@ -870,11 +870,89 @@ def svg_code_for(description: str, verbose: bool = True) -> Optional[str]:
     return _svg_bits_code(_page_to_rows(page))
 
 
+_SPEC_PROMPT = """把一句话变成部件清单，只输出一行 JSON。
+
+示例：
+汉堡 -> {"builder":"stack","layers":["bun_bottom","cheese","patty","lettuce","bun_top"],"decor":[]}
+蛋糕 -> {"builder":"stack","layers":["sponge","icing"],"decor":["candle"]}
+
+可用部件：bun_top bun_bottom patty lettuce cheese tomato sponge cream icing berry candle
+规则：只选 3~6 个；按从下往上写（最后一个是顶）。
+要画：「%s」"""
+
+# 只有这些题材才走"部件堆叠"。别的题材（猫、飞机）硬套会出四不像。
+_STACK_WORDS = ("汉堡", "三明治", "肉夹馍", "蛋糕", "千层", "面包", "热狗",
+                "甜筒", "cupcake", "cup cake", "帕尼尼", "贝果", "饼干塔")
+
+
+def spec_code_for(description: str, verbose: bool = True) -> Optional[str]:
+    """
+    部件清单路线：模型只选部件（1~2 秒、输出几十 token），几何由 compose.py 算。
+
+    【为什么这条路能成而 SVG 不行】同一句"一个汉堡"：
+      27B 直接写 SVG        -> 三条横杠（没有几何感）
+      7B 直接写 SVG         -> 三个矩形竖着堆成一根白柱
+      27B 只选部件 + 代码摆  -> 汉堡（穹顶面包/波浪生菜/芝士/肉饼/底面包）
+    模型擅长"汉堡有面包和肉饼"，不擅长"面包该在 y=20、宽 86"。把后者交给代码。
+    """
+    if not any(w in description for w in _STACK_WORDS):
+        return None
+    try:
+        import compose
+    except Exception:  # noqa: BLE001
+        return None
+
+    try:
+        text = _chat_text(
+            [{"role": "user", "content": _SPEC_PROMPT % description}],
+            temperature=0.2, max_tokens=160, timeout=_llm_timeout(120.0), what="部件清单",
+        )
+    except LLMError:
+        return None
+
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return None
+    try:
+        spec = json.loads(m.group(0))
+    except ValueError:
+        return None
+
+    layers = [n for n in spec.get("layers", []) if n in compose.PARTS]
+    if len(layers) < 2:
+        return None
+    spec["layers"] = layers
+
+    try:
+        frame = compose.render(spec)
+    except Exception as e:  # noqa: BLE001
+        if verbose:
+            print("[agent] 部件清单渲染失败（%s）" % e)
+        return None
+    if verbose:
+        print("[agent] 部件清单：%s + %s"
+              % ("/".join(layers), "/".join(spec.get("decor", [])) or "无装饰"))
+    return _svg_bits_code(_page_to_rows(frame))
+
+
 def code_for(description: str, use_cache: bool = True,
              verbose: bool = True) -> str:
     """
     拿一段能用的绘图代码。**优先走 SVG 路线**，不行再回退到让模型写画布代码。
     """
+    # 1) 部件清单路线：模型只选部件（约 1~2 秒、几十 token），几何由 compose.py 算。
+    #    只对堆叠类题材生效（见 _STACK_WORDS），别的题材直接跳过。
+    spec_code = spec_code_for(description, verbose=verbose)
+    if spec_code:
+        try:
+            _validate_code(spec_code)
+            if use_cache:
+                save_cached(description, spec_code)
+            return spec_code
+        except SandboxError as e:
+            if verbose:
+                print("[agent] 部件清单版渲染失败（%s），继续尝试下一条路" % e)
+
     if (os.environ.get("OLED_DRAW_SVG", "1") or "1") != "0":
         # 只在"命中模板"或"这个题材还没缓存"时才走 SVG：
         # 已缓存的画布作品（手调过、验证过）不被自动覆盖。

@@ -811,8 +811,53 @@ def _page_to_rows(page: bytes) -> bytes:
     return bytes(out)
 
 
-def _svg_bits_code(bits: bytes) -> str:
+_MOTION_WORDS = (
+    ("sway", ("摇晃", "摇摆", "左右", "摆")),
+    ("pulse", ("闪烁", "闪一下", "呼吸灯", "闪")),
+    ("bob", ("浮动", "飘", "呼吸", "上下", "动图", "动起来")),
+    ("none", ("静止", "别动", "不要动")),
+)
+
+
+def _motion_for(description: str) -> Optional[str]:
+    """从描述里挑运动方式；没说就返回 None（由调用方决定默认值）。"""
+    for motion, words in _MOTION_WORDS:
+        if any(w in description for w in words):
+            return motion
+    return None
+
+
+def _bits_anim_code(bits: bytes, motion: str = "bob") -> str:
+    """
+    把一帧位图包成"会动"的 draw()。
+
+    只有整体位移/闪烁 —— 因为素材是 SD 出的**静态图**，没有部件级信息，
+    做不了挥手、眨眼那种关节动画（那要程序化逐帧重算几何，见 anim.py 的 cat/dog）。
+
+    bob   上下浮动 2.5 像素（最不容易看出接缝，适合食物/静物）
+    sway  左右摇摆 3 像素
+    pulse 每 1.6 秒闪一次（明暗节奏）
+    """
+    lit = "".join("\\x%02x" % b for b in bits)
+    if motion == "sway":
+        body = "    dx = int(round(3 * math.sin(t * 1.8)))\n    c.blit(dx, 0, 128, 64, _BITS)"
+    elif motion == "pulse":
+        body = ("    if int(t * 2.5) % 10 != 9:\n"
+                "        c.blit(0, 0, 128, 64, _BITS)")
+    else:
+        body = "    dy = int(round(2.5 * math.sin(t * 2.2)))\n    c.blit(0, dy, 128, 64, _BITS)"
+    return ('import math\n\n'
+            '# 由位图 + 运动模板生成（128x64 1bit，按行 MSB）\n'
+            '_BITS = b"%s"\n\n\n'
+            'def draw(c, t, p):\n'
+            '    c.clear()\n'
+            '%s\n' % (lit, body))
+
+
+def _svg_bits_code(bits: bytes, motion: Optional[str] = None) -> str:
     """生成一段 draw()：把预渲染好的位图 blit 上去。沙箱没有 bytes()，所以用字面量。"""
+    if motion and motion != "none":
+        return _bits_anim_code(bits, motion)
     lit = "".join("\\x%02x" % b for b in bits)
     return ('# 由 SVG 光栅化而来（128x64 1bit，按行 MSB）\n'
             '_BITS = b"%s"\n\n\n'
@@ -867,7 +912,7 @@ def svg_code_for(description: str, verbose: bool = True) -> Optional[str]:
     if verbose:
         ink = sum(bin(b).count("1") for b in page)
         print("[agent] SVG -> 点阵 OK（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
-    return _svg_bits_code(_page_to_rows(page))
+    return _svg_bits_code(_page_to_rows(page), _motion_for(description))
 
 
 _SPEC_PROMPT = """把一句话变成部件清单，只输出一行 JSON。
@@ -932,7 +977,7 @@ def spec_code_for(description: str, verbose: bool = True) -> Optional[str]:
     if verbose:
         print("[agent] 部件清单：%s + %s"
               % ("/".join(layers), "/".join(spec.get("decor", [])) or "无装饰"))
-    return _svg_bits_code(_page_to_rows(frame))
+    return _svg_bits_code(_page_to_rows(frame), _motion_for(description))
 
 
 def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
@@ -959,7 +1004,12 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
         if verbose:
             print("[agent] SD 出图失败（%s），走其他路径" % e)
         return None
-    return _svg_bits_code(_page_to_rows(frame))
+    # SD 素材默认让它轻微浮动（纯静态图标在 OLED 上显得死板）；
+    # 说"静止/别动"可以关掉。
+    motion = _motion_for(description) or "bob"
+    if verbose and motion != "none":
+        print("[agent] 运动模板：%s" % motion)
+    return _svg_bits_code(_page_to_rows(frame), motion)
 
 
 def _clean_subject(text: str) -> str:

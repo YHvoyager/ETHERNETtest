@@ -518,14 +518,30 @@ def match_rules(text: str) -> RuleHit:
     # ⚠ "没说什么，回去让动画规则再试" 与 "说清楚了但兜不住" 必须**分开**：
     #   前者要 `continue`（不能 return None），否则 "把眼睛画出来" 就再也
     #   到不了下面的内置动画规则。踩过一次。
-    if re.search(r"画|绘画|绘|手绘", low) and not re.search(
-            r"播|放|来点|来段|来只|来匹|动画|演示|演一下", low):
+    # ⚠ "画…播 5 秒" 这种**带时长的画图请求**要能进这条规则。
+    #   旧版只要句子里出现"播/放"就整条否掉，结果 `画一个走时的时钟 播 5 秒`
+    #   落到 action=None（同一句话不加"播 5 秒"反而正常）。
+    #   判据：句子以"画/绘"开头就当画图请求，不管后面有没有"播"。
+    _starts_with_draw = low.lstrip().startswith(("画", "绘"))
+    if re.search(r"画|绘画|绘|手绘", low) and (
+            _starts_with_draw
+            or not re.search(r"播|放|来点|来段|来只|来匹|动画|演示|演一下", low)):
         # ⚠ 量词要吃掉一整个（"一只/一辆/一条/一个/一张/一幅"）。
         #   早先写成字符类 [一了个只条…] 只吃下一个字，"画一只猫" 会被切出
         #   "只猫"，把量词当成画面内容的开头交下去。
         m = re.search(r"(?:画|绘)\s*(?:[一这那哪]\s*[个只辆条张幅匹头棵朵群片]?"
                       r"|[个只辆条张幅匹])\s*(.+)$", s)
         what = (m.group(1).strip() if m else "").strip("，。,.!！ ")
+        # 时长/倍速要从画名里剥掉，别让它变成提示词的一部分（"时钟 播 5 秒"）
+        extra = {}
+        sec = re.search(r"([\d.]+)\s*秒", what)
+        if sec:
+            extra["seconds"] = float(sec.group(1))
+        spd = re.search(r"([\d.]+)\s*倍速", what)
+        if spd:
+            extra["speed"] = float(spd.group(1))
+        what = re.sub(r"[\s，,]*(?:播|放|来)?\s*[\d.]+\s*(?:秒|倍速).*$", "", what).strip()
+        what = re.sub(r"[\s，,]*(?:播|放)\s*$", "", what).strip()
         # 空壳说法（画一张图 / 画个东西）不是画面描述，交给后面的层。
         # ⚠ 一个字的主语也要认（"画一只猫""画条鱼"）：素材库里猫/狗/鱼都是单词，
         #   旧版用 len>=2 把它们全挡掉了，结果又退回让模型现画 —— 又丑又慢 20 秒。
@@ -540,9 +556,10 @@ def match_rules(text: str) -> RuleHit:
             sprite = sprites.find(what)
             if sprite and not force_new:
                 return _plan("anim", sprite, by="rule#sprite",
-                             why="素材库里有这个画面：%s（手工画的，不走模型）" % sprite)
+                             why="素材库里有这个画面：%s（手工画的，不走模型）" % sprite,
+                             **extra)
             return _plan("draw", what, by="rule#draw",
-                         why="现画一个画面：%s" % what)
+                         why="现画一个画面：%s" % what, **extra)
         # "画"字是主语的一部分（"把眼睛画出来"）或纯空壳（"画一张图"）：
         # **都不是新画面请求**，交给下面的内置动画规则再试一次，别在这里收口。
         # 想画新东西请用"画一只猫 / 画个笑脸"这种说清楚了的说法。

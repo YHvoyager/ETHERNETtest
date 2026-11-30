@@ -460,7 +460,9 @@ async function say(text) {
 //   后台线程还在发 UDP 占着板子，是最难排查的一类状态。
 // ---------------------------------------------------------------------------
 async function playAnim(text, row, act, seconds = 0) {
-  row.replaceChildren(el("span", "hint", "播放中…"));
+  // ⚠ 这里先是"生成"阶段（模型写代码/渲染/SD 出图，可能几十秒），之后才是"播放"。
+  //   以前一律写"播放中…"，SD 要 50 秒，用户会以为卡死了。
+  row.replaceChildren(el("span", "hint", "生成中…（SD 约 50 秒）"));
   const bar = el("div", "bar");
   bar.append(el("i"));
   act.append(bar);

@@ -81,14 +81,20 @@ def stop_engine(verbose=True):
 
 
 def start_engine(verbose=True):
-    """后台把引擎拉回来。用 cmd /c start 让它脱离本进程，别被当成子进程收走。"""
+    """
+    后台把引擎拉回来。
+
+    ⚠ 必须用 `cmd /c start` 做**真正的脱离**：直接 Popen(bat) 即使加了
+    DETACHED_PROCESS，父进程（api.py 或测试脚本）一退出，引擎也跟着被收走
+    —— 表现为"弹了一下就没了，8091 又变 000"。踩过一次。
+    """
     if _engine_pid():
         return False
-    log = os.path.join(os.path.dirname(BAT), "logs", "run-sd-restore.log")
-    subprocess.Popen('cmd /c "%s" > "%s" 2>&1' % (BAT, log),
-                     shell=True, creationflags=0x00000008)  # DETACHED_PROCESS
+    subprocess.Popen(["cmd", "/c", "start", "", BAT],
+                     cwd=os.path.dirname(BAT),
+                     creationflags=0x00000008 | 0x00000200)  # DETACHED | NEW_PROCESS_GROUP
     if verbose:
-        print("[sd] 引擎已重新拉起（后台，约 10 秒就绪）")
+        print("[sd] 引擎已重新拉起（脱离父进程，约 5 秒就绪）")
     return True
 
 

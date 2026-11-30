@@ -500,7 +500,10 @@ def _make_renderer(plan: Dict[str, Any]) -> Tuple[Any, str]:
         return (lambda t, p: agent._render_named(fn, t, p)), "内置动画 %s" % arg
 
     if action == "draw":
-        code = agent.code_for(str(arg), use_cache=True, verbose=False)
+        # backend 由前端选择："sd" 强制本地 SD，"ninfer" 强制走模板/部件清单。
+        # 缺省 "auto" 保持原行为（说"现画"才用 SD）。
+        code = agent.code_for(str(arg), use_cache=True, verbose=False,
+                              backend=str(plan.get("backend") or "auto"))
         rend = agent.Renderer(code, timeout=3.0)
         # ⚠ 第一次画某个画面的开销是"调用 LLM 写代码 + 试渲染"，实测 3~10 秒。
         #   /play 里若把它算进首个帧间隔，绝对时间轴对齐会先把这段时间等掉；
@@ -890,6 +893,7 @@ class Handler(BaseHTTPRequestHandler):
         out: Dict[str, Any] = {"raw": text, "action": plan.get("action"),
                                "arg": plan.get("arg"), "by": plan.get("by"),
                                "why": plan.get("why", "")}
+        plan["backend"] = str(data.get("backend") or "auto").lower()
 
         if plan.get("action") not in ("anim", "draw"):
             # 不是动画请求。明确告诉前端该走哪条路，别让它自己猜。
@@ -949,6 +953,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"error": "这条不是画面请求（%s）"
                                              % (plan.get("action") or "无法分派"),
                                     "why": plan.get("why", "")})
+        plan["backend"] = str(data.get("backend") or "auto").lower()
         try:
             png = _render_png(plan, t)
         except (SandboxError, agent.LLMError) as e:

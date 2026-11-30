@@ -1018,25 +1018,39 @@ def _clean_subject(text: str) -> str:
 
 
 def code_for(description: str, use_cache: bool = True,
-             verbose: bool = True) -> str:
+             verbose: bool = True, backend: str = "auto") -> str:
     """
     拿一段能用的绘图代码。优先级：
       ① SVG 模板 ② 本地 SD ③ 部件清单 ④ 模型写 SVG ⑤ 模型写画布代码
+
+    backend 决定"谁来画"，界面上可切换：
+      "sd"     —— 强制本地 Stable Diffusion：慢（~50 秒），最细，适合成品图
+      "ninfer" —— 强制 ninfer 路线（模板/部件清单/SVG）：2 秒级，线条干净，适合动图
+      "auto"   —— 说"现画"才用 SD，否则走 ninfer 那一套（默认）
     """
-    description = _clean_subject(description)
-    # 1) 本地 SD 出图：真的让模型画（约 60 秒，CPU）。这是"现画"的首选。
-    # 只有**明确**说"现画/自己画/重新画"时才走 SD（或 OLED_DRAW_SD=always 强制）。
-    # 否则 SD 会把本该走模板/部件清单的请求全部抢走 —— 一次 50 秒，等于拖垮整个助手。
+    backend = (backend or "auto").strip().lower()
     explicit_new = bool(re.search(r"现画|现生成|自己画|重新画|用模型画", description or ""))
     force_sd = (os.environ.get("OLED_DRAW_SD", "") or "").lower() == "always"
+    if backend == "sd":
+        force_sd = True
+    elif backend == "ninfer":
+        force_sd = False
+        explicit_new = False
     description = _clean_subject(description)
+    # 1) 本地 SD 出图：真的让模型画（约 50 秒，CPU）。
+    # ⚠ 不能无条件走 SD：它会把本该 2 秒出图的需求全拖成 50 秒（踩过）。
+    #   SD 的结果单独用 " #sd" 后缀缓存，免得和 ninfer 版本互相覆盖。
     if explicit_new or force_sd:
+        if use_cache:
+            cached_sd = load_cached(description + " #sd")
+            if cached_sd is not None:
+                return cached_sd
         sd_code = sd_code_for(description, verbose=verbose)
         if sd_code:
             try:
                 _validate_code(sd_code)
                 if use_cache:
-                    save_cached(description, sd_code)
+                    save_cached(description + " #sd", sd_code)
                 return sd_code
             except SandboxError as e:
                 if verbose:

@@ -34,10 +34,15 @@ BAT = r"D:\ninfer\start-8g.bat"
 # 提示词模板：**必须**是 coloring-book 硬描边风格。
 # 实测：写 "black outline icon" 出抽象色块；写 "black ink line drawing" 出铅笔素描
 # （有阴影，二值化后糊成黑块）；只有 coloring book 这套能在 1bpp 下站住。
-PROMPT = ("{subject}, coloring book page style, thick black outlines only, "
-          "no shading, white background, centered, wide composition, simple cartoon")
+PROMPT = ("a single {subject}, coloring book page style, thick black outlines only, "
+          "white interior, unfilled shapes, no shading, white background, "
+          "one object, centered, simple cartoon")
+# 负向必须压住 SD1.5 在宽画布上的两大毛病：**复制主体**和**到处撒装饰**
+# （实测"冰激凌"会画成两个碗 + 一圈星号）。duplicate/two/pair/side by side 缺一不可。
 NEGATIVE = ("photo, shading, grayscale, gradient, color, blurry, text, hatching, "
-            "duplicate, frame, border, multiple objects")
+            "two, pair, duplicate, repeated, mirrored, side by side, split, "
+            "multiple objects, frame, border, sparkles, stars, decoration, pattern, "
+            "solid black, filled, silhouette, heavy ink")
 
 
 def available() -> bool:
@@ -118,7 +123,9 @@ def _to_english(subject: str) -> str:
         import agent
         txt = agent._chat_text(
             [{"role": "user", "content":
-              "把下面的画面描述翻成简短的英文名词短语（例如：一个汉堡 -> a hamburger）。"
+              "把下面的画面描述翻成**画得出来的具体英文短语**，要说清形状/容器/姿态。"
+              "例如：冰激凌 -> an ice cream cone with two scoops；"
+              "汉堡 -> a hamburger with sesame bun and lettuce；猫 -> a sitting cat。"
               "只输出英文，不要解释，不要引号：「%s」" % subject}],
             temperature=0.1, max_tokens=48, timeout=60.0, what="译名",
         )
@@ -131,8 +138,8 @@ def _to_english(subject: str) -> str:
 
 
 def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
-             width: int = 512, height: int = 256, verbose: bool = True) -> str:
-    """调 sd-cli 出图。返回 out_png 路径。"""
+             width: int = 512, height: int = 512, verbose: bool = True) -> str:
+    """调 sd-cli 出图。返回 out_png 路径。\n\n    默认 512x512 = SD1.5 的原生尺寸，最稳；不要随手改成 2:1（见 to_frame 的说明）。\n    """
     if not available():
         raise RuntimeError("sd-cli 或模型不存在：%s / %s" % (CLI, MODEL))
     subject_en = _to_english(subject)
@@ -154,15 +161,53 @@ def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
     return out_png
 
 
-def to_frame(png: str, threshold: int = 170) -> bytes:
+def to_frame(png: str, threshold: int = 120) -> bytes:
     """
-    图片 -> 1024 字节页格式帧。
+    图片 -> 1024 字节页格式帧：**自动裁到主体，再等比铺满 128x64**。
 
-    参数是试出来的：白底 + 反色 + 阈值 170 -> 只有黑描边被点亮，白底和留边都不亮。
+    【为什么不再固定按 2:1 生成】
+    试过两轮"直接生成 512x256"，汉堡能成、冰激凌连续三次都画成两个碗/一堆装饰——
+    SD1.5 只学过 512x512 方图，2:1 属于训练分布之外，宽画布会诱导它"填满宽度"。
+    所以改成：**512x512 原生尺寸出图**（最稳），再按墨迹外接框裁掉空白，
+    等比缩放到 128x64 居中。主体多高就占多高，不会被拉变形，也不会浪费像素。
     """
     import img2oled
-    return img2oled.convert(png, mode="graphic", threshold=threshold,
-                            invert=True, background="#ffffff", supersample=4)
+
+    # ⚠ 直接读 PNG 像素，**不要**走 img2oled.rasterize：
+    #   Edge 的视口比 --window-size 略宽，截图会把图片整体右移、左边留一条黑边，
+    #   外接框于是被算到整张图（实测 bbox = 0..447，还多出一条竖线）。
+    #   SD 输出的是 PNG 位图，本来就不需要浏览器。
+    w, h, pixels = img2oled.read_png(png)
+    gray = img2oled.to_gray(w, h, pixels)
+
+    # coloring-book 是"白底黑线"，所以线条 = 暗像素
+    ink = bytearray(1 if v < threshold else 0 for v in gray)
+    xs = [x for y in range(h) for x in range(w) if ink[y * w + x]]
+    if not xs:
+        raise ValueError("整张图没有可画的内容（全白）")
+    ys = [y for y in range(h) for x in range(w) if ink[y * w + x]]
+    pad = 2
+    x0, x1 = max(0, min(xs) - pad), min(w - 1, max(xs) + pad)
+    y0, y1 = max(0, min(ys) - pad), min(h - 1, max(ys) + pad)
+    cw, ch = x1 - x0 + 1, y1 - y0 + 1
+
+    scale = min(126.0 / cw, 60.0 / ch)      # 留 1~2 像素边，别贴死边
+    ow, oh = max(1, int(cw * scale)), max(1, int(ch * scale))
+
+    # ⚠ 先缩**灰度**再二值化，不能先二值化再缩：
+    #   先二值化的话，块内墨迹过半就整块点亮，细线会糊成一片白块（实测汉堡变面饼）。
+    crop = [gray[(y0 + yy) * w + x0 + xx] for yy in range(ch) for xx in range(cw)]
+    small = img2oled.box_downsample(crop, cw, ch, ow, oh)
+    on = bytearray(1 if v < threshold else 0 for v in small)   # 线条=暗像素
+
+    canvas = bytearray(128 * 64)
+    offx, offy = (128 - ow) // 2, (64 - oh) // 2
+    for yy in range(oh):
+        row = (offy + yy) * 128 + offx
+        for xx in range(ow):
+            if on[yy * ow + xx]:
+                canvas[row + xx] = 1
+    return img2oled.pack_pages(canvas, 128, 64)
 
 
 def render(subject: str, steps: int = 18, seed: int = 11,
@@ -193,7 +238,7 @@ def main() -> int:
     ap.add_argument("-o", "--output", help="输出前缀（默认 ./sd_draw）")
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--steps", type=int, default=18)
-    ap.add_argument("--threshold", type=int, default=170)
+    ap.add_argument("--threshold", type=int, default=120)
     ap.add_argument("--keep-engine", action="store_true", help="不停引擎（内存够时用）")
     ap.add_argument("--send", metavar="HOST", help="UDP 发一帧到板子")
     ap.add_argument("--port", type=int, default=5000)

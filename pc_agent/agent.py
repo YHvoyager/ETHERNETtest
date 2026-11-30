@@ -550,9 +550,25 @@ def load_cached(description: str) -> Optional[str]:
     return None
 
 
-def save_cached(description: str, code: str) -> str:
+def save_cached(description: str, code: str, overwrite: bool = True) -> Optional[str]:
+    """
+    写缓存。`overwrite=False` 时**只填空位**：已有"真代码"（模型画/手调的动画）就保住它。
+
+    ⚠ 事故记录（2026-11-30）：SD 出的位图（`_BITS = b"..."`）和 ninfer 的动画共用同一个
+      key，用户在界面上选 SD 试"走时的时钟"，直接把手调好的时钟动画覆盖成了"一张图在上下浮"。
+      从此位图路线一律 `overwrite=False`：位图之间可以互相更新（改了 SVG 能生效），
+      但**不许盖掉真代码**。
+    """
     os.makedirs(CACHE_DIR, exist_ok=True)
     path = _cache_path(description)
+    if not overwrite and os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        except OSError:
+            old = ""
+        if old and "_BITS = b" not in old:
+            return None
     with open(path, "w", encoding="utf-8") as f:
         f.write("# 描述：%s\n" % description)
         f.write(code)
@@ -1050,7 +1066,7 @@ def code_for(description: str, use_cache: bool = True,
             try:
                 _validate_code(sd_code)
                 if use_cache:
-                    save_cached(description + " #sd", sd_code)
+                    save_cached(description + " #sd", sd_code, overwrite=False)
                 return sd_code
             except SandboxError as e:
                 if verbose:
@@ -1063,7 +1079,7 @@ def code_for(description: str, use_cache: bool = True,
         try:
             _validate_code(spec_code)
             if use_cache:
-                save_cached(description, spec_code)
+                save_cached(description, spec_code, overwrite=False)
             return spec_code
         except SandboxError as e:
             if verbose:
@@ -1079,7 +1095,7 @@ def code_for(description: str, use_cache: bool = True,
                 try:
                     _validate_code(code)
                     if use_cache:
-                        save_cached(description, code)
+                        save_cached(description, code, overwrite=False)
                     return code
                 except SandboxError as e:
                     if verbose:

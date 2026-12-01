@@ -871,7 +871,7 @@ def _motion_for(description: str) -> Optional[str]:
     return None
 
 
-def _bits_anim_code(bits: bytes, motion: str = "bob") -> str:
+def _bits_anim_code(bits: bytes, motion: str = "bob", fit: bool = True) -> str:
     """
     把一帧位图包成"会动"的 draw()。
 
@@ -885,10 +885,11 @@ def _bits_anim_code(bits: bytes, motion: str = "bob") -> str:
     # 在生成时就把位图铺满，而不是渲染时拉：这样 sway/bob 的 3 像素振幅
     # 仍是最终屏幕上的 3 像素，不会被放大成 13 像素。
     # 会平移的模板留 4 像素边距（120x56），否则铺到 124x60 后一 blit 位移就被裁掉。
-    if motion in ("sway", "bob"):
-        bits = _fit_rows(bits, target_w=120, target_h=56)
-    else:
-        bits = _fit_rows(bits)
+    if fit:
+        if motion in ("sway", "bob"):
+            bits = _fit_rows(bits, target_w=120, target_h=56)
+        else:
+            bits = _fit_rows(bits)
     lit = "".join("\\x%02x" % b for b in bits)
     if motion == "sway":
         body = "    dx = int(round(3 * math.sin(t * 1.8)))\n    c.blit(dx, 0, 128, 64, _BITS)"
@@ -897,7 +898,9 @@ def _bits_anim_code(bits: bytes, motion: str = "bob") -> str:
                 "        c.blit(0, 0, 128, 64, _BITS)")
     else:
         body = "    dy = int(round(2.5 * math.sin(t * 2.2)))\n    c.blit(0, dy, 128, 64, _BITS)"
-    return ('# @fit-baked 生成画面：已裁到主体铺满 128x64（运动在原位）\n'
+    head = ("# @fit-baked 生成画面：已裁到主体铺满 128x64（运动在原位）\n" if fit
+            else "# @fit-baked 生成画面：512x256 等比转点阵，未做横向拉伸\n")
+    return (head +
             'import math\n\n'
             '# 由位图 + 运动模板生成（128x64 1bit，按行 MSB）\n'
             '_BITS = b"%s"\n\n\n'
@@ -906,13 +909,21 @@ def _bits_anim_code(bits: bytes, motion: str = "bob") -> str:
             '%s\n' % (lit, body))
 
 
-def _svg_bits_code(bits: bytes, motion: Optional[str] = None) -> str:
-    """生成一段 draw()：把预渲染好的位图 blit 上去。沙箱没有 bytes()，所以用字面量。"""
+def _svg_bits_code(bits: bytes, motion: Optional[str] = None,
+                   fit: bool = True) -> str:
+    """生成一段 draw()：把预渲染好的位图 blit 上去。沙箱没有 bytes()，所以用字面量。
+
+    fit=False 给 SD 512x256 路线用：源图本来就是 2:1，to_frame 已等比转好，
+    再 fit 就是二次拉伸（用户明确反对"强行拉伸"）。
+    """
     if motion and motion != "none":
-        return _bits_anim_code(bits, motion)
-    bits = _fit_rows(bits)
+        return _bits_anim_code(bits, motion, fit=fit)
+    if fit:
+        bits = _fit_rows(bits)
     lit = "".join("\\x%02x" % b for b in bits)
-    return ('# @fit-baked 生成画面：已裁到主体铺满 128x64（运动在原位）\n'
+    head = ("# @fit-baked 生成画面：已裁到主体铺满 128x64（运动在原位）\n" if fit
+            else "# @fit-baked 生成画面：512x256 等比转点阵，未做横向拉伸\n")
+    return (head +
             '# 由 SVG 光栅化而来（128x64 1bit，按行 MSB）\n'
             '_BITS = b"%s"\n\n\n'
             'def draw(c, t, p):\n'
@@ -1054,7 +1065,7 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
     本地 Stable Diffusion 出图路线：真的让模型画，再二值化成点阵。
 
     sd_draw.py 内部会"停引擎 -> 出图 -> 转点阵 -> 拉起引擎"（CPU 版要 2 GB 内存）。
-    出图约 50~100 秒（CPU，512x512 原生方图 + 自动裁主体，18 步）；CUDA 版预计 ~7 秒。
+    出图约 50~100 秒（CPU，512x256 严格 2:1 + 等比转点阵，18 步）；不横向拉伸。
     关掉这条路： set OLED_DRAW_SD=0；强制走这条： set OLED_DRAW_SD=always
     """
     if (os.environ.get("OLED_DRAW_SD", "1") or "1") == "0":
@@ -1071,10 +1082,10 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
         import os as _os
         import tempfile as _tf
         src_png = _os.path.join(_tf.gettempdir(), "sd_source_%s.png" % _os.getpid())
-        # fill=False：to_frame 只做等比裁切，铺满统一交给 Renderer 的 # @fit，
-        # 否则会二次拉伸（实测点亮率 4.1% -> 5.3%，海豚被拉扁）
+        # 512x256 原生 2:1：to_frame 只裁 bbox + 等比缩到 124x60。
+        # 绝对不能再走 # @fit 拉伸——用户明确反对"强行拉伸方图"。
         frame = sd_draw.render(description, verbose=verbose, source_out=src_png,
-                               fill=False)
+                               fill=True)
         _remember_source(description, "sd", src_png)
     except Exception as e:  # noqa: BLE001
         if verbose:
@@ -1085,7 +1096,7 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
     motion = _motion_for(description) or "bob"
     if verbose and motion != "none":
         print("[agent] 运动模板：%s" % motion)
-    return _svg_bits_code(_page_to_rows(frame), motion)
+    return _svg_bits_code(_page_to_rows(frame), motion, fit=False)
 
 
 def _clean_subject(text: str) -> str:

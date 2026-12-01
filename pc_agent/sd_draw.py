@@ -2,10 +2,11 @@
 """
 sd_draw.py —— 本地 Stable Diffusion 出图，直接产出 1024 字节点阵帧。
 
-【画布尺寸：512x512 原生方图 + 自动裁主体】
- OLED 是 128x64 = 2:1。试过直接按 512x256（严格 2:1）生成，结果 SD1.5 在训练分布外
- 疯狂复制主体（冰激凌画成两个碗）。最终方案是：**512x512 原生尺寸出图**，
- 再由 to_frame() 按墨迹外接框裁掉空白、等比铺满 128x64。详见 to_frame() 的说明。
+【画布尺寸：512x256，严格 2:1 出图】
+ OLED 是 128x64 = 2:1。按用户要求让 SD 直接生成 512x256，转点阵时只做等比缩放，
+ **不做横向强行拉伸**。早期试 512x256 时出现过"复制主体"（冰激凌变两个碗），
+ 靠强负向提示词（duplicate/pair/mirrored/side by side...）压住；如果某次仍复制，
+ 换 seed 重画，不要退回拉伸方图的路子。
 
 【为什么要停引擎】
 SD 在 CPU 上跑（本机装的是 sd.cpp 的 CPU 版，CUDA 版 428MB 走 GitHub 一直断流），
@@ -21,6 +22,7 @@ SD 在 CPU 上跑（本机装的是 sd.cpp 的 CPU 版，CUDA 版 428MB 走 GitH
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,14 +37,15 @@ BAT = r"D:\ninfer\start-8g.bat"
 # 提示词模板：**必须**是 coloring-book 硬描边风格。
 # 实测：写 "black outline icon" 出抽象色块；写 "black ink line drawing" 出铅笔素描
 # （有阴影，二值化后糊成黑块）；只有 coloring book 这套能在 1bpp 下站住。
-PROMPT = ("a single {subject}, coloring book page style, thick black outlines only, "
-          "white interior, unfilled shapes, no shading, white background, "
-          "one object, centered, simple cartoon")
+PROMPT = ("a single {subject}, full body, side view, coloring book page style, "
+          "thick black outlines only, white interior, unfilled shapes, no shading, "
+          "plain white background, one object, centered, simple cartoon")
 # 负向必须压住 SD1.5 在宽画布上的两大毛病：**复制主体**和**到处撒装饰**
 # （实测"冰激凌"会画成两个碗 + 一圈星号）。duplicate/two/pair/side by side 缺一不可。
 NEGATIVE = ("photo, shading, grayscale, gradient, color, blurry, text, hatching, "
             "two, pair, duplicate, repeated, mirrored, side by side, split, "
             "multiple objects, frame, border, sparkles, stars, decoration, pattern, "
+            "ornate, mandala, floral, rosette, symmetrical ornament, "
             "solid black, filled, silhouette, heavy ink")
 
 
@@ -108,18 +111,58 @@ def start_engine(verbose=True):
 # 出图
 # ---------------------------------------------------------------------------
 
+# ⚠ 离线译名表：ninfer 引擎（8091）经常没开，不能把中文原样喂给 SD1.5。
+#   实测 2026-12-01：引擎不在时"狗"直接进提示词，SD 吐出一整版花纹/曼陀罗。
+#   常见题材先走这张表，命中即走；没命中再试本地 27B。
+_ZH_EN = {
+    "狗": "a dog", "小狗": "a small dog", "狗崽": "a puppy", "小狗崽": "a puppy",
+    "猫": "a cat", "小猫": "a small cat", "猫咪": "a cat",
+    "鲸鱼": "a whale", "海豚": "a dolphin", "鲨鱼": "a shark", "鱼": "a fish",
+    "冰激凌": "an ice cream cone with two scoops", "冰淇淋": "an ice cream cone with two scoops",
+    "汉堡": "a hamburger with sesame bun and lettuce", "热狗": "a hot dog",
+    "飞机": "an airplane", "大象": "an elephant", "袋鼠": "a kangaroo",
+    "树懒": "a sloth", "马": "a horse", "兔子": "a rabbit", "老鼠": "a mouse",
+    "牛": "a cow", "羊": "a sheep", "猪": "a pig", "青蛙": "a frog",
+    "狮子": "a lion", "老虎": "a tiger", "熊猫": "a panda", "狐狸": "a fox",
+    "鸟": "a bird", "小鸡": "a chick", "鸭子": "a duck",
+    "消防栓": "a fire hydrant", "香烟": "a cigarette", "烟": "a cigarette",
+    "人脸": "a human face", "哆啦A梦": "Doraemon", "山": "a mountain",
+    "伞": "an umbrella", "花": "a flower", "太阳": "a sun", "月亮": "a crescent moon",
+    "星星": "a five-pointed star", "云": "a cloud", "彩虹": "a rainbow",
+    "机器人": "a robot", "汽车": "a car", "自行车": "a bicycle", "火车": "a train",
+    "房子": "a house", "船": "a boat", "火箭": "a rocket", "热气球": "a hot air balloon",
+    "时钟": "a clock", "闹钟": "an alarm clock", "手表": "a wristwatch",
+    "眼镜": "a pair of glasses", "钥匙": "a key", "杯子": "a cup",
+    "瓶子": "a bottle", "书": "a book", "苹果": "an apple", "香蕉": "a banana",
+    "西瓜": "a watermelon", "草莓": "a strawberry", "蛋糕": "a cake",
+}
+
+# 量词前缀（"一只小狗" -> "小狗"），只剥开头，不动主体本身
+_MEASURE_PREFIX = re.compile(
+    r"^一?(只|条|个|幅|张|架|辆|艘|座|台|盏|块|根|支|枝|颗|粒|株|棵|朵|匹|头|群|片|"
+    r"把|顶|间|扇|堵|册|本|盘|碗|杯|壶|桶|盒|包|瓶|罐|袋|箱|卷|束|堆|排|组|套|份|件)\s*")
+
+
 def _to_english(subject: str) -> str:
     """
     中文题材先翻成英文 —— SD1.5 的文本编码器只认英文。
 
-    实测：直接把"汉堡"塞进提示词，出来是一堆花纹/两个并排的怪东西（模型把中文
-    当成了无意义 token）。翻成 "a hamburger" 后立刻正常。
-
-    翻译走本机 27B（1~2 秒）；引擎不在或翻译失败就原样返回，不阻塞出图。
+    优先级：离线词典 -> 本机 27B -> 报错。
+    ⚠ 绝不能把中文原样返回：2026-12-01 引擎没开时"狗"被当成无意义 token，
+      SD 画出整版花纹，用户以为模型坏了。
     """
     import re
     if re.search(r"[a-zA-Z]", subject) and not re.search(r"[\u4e00-\u9fff]", subject):
         return subject
+
+    key = _MEASURE_PREFIX.sub("", (subject or "").strip()) or subject.strip()
+    if key in _ZH_EN:
+        return _ZH_EN[key]
+    # 把量词剥掉后再查一次原词（比如"一只小狗"已处理，"一条小狗"同理）
+    for k, v in _ZH_EN.items():
+        if key.startswith(k) and len(key) - len(k) <= 2:
+            return v
+
     try:
         import agent
         txt = agent._chat_text(
@@ -127,20 +170,25 @@ def _to_english(subject: str) -> str:
               "把下面的画面描述翻成**画得出来的具体英文短语**，要说清形状/容器/姿态。"
               "例如：冰激凌 -> an ice cream cone with two scoops；"
               "汉堡 -> a hamburger with sesame bun and lettuce；猫 -> a sitting cat。"
-              "只输出英文，不要解释，不要引号：「%s」" % subject}],
+              "只输出英文，不要解释，不要引号：「%s」" % key}],
             temperature=0.1, max_tokens=48, timeout=60.0, what="译名",
         )
         en = " ".join(txt.split()).strip(" .\"'，。")
-        if en and re.search(r"[a-zA-Z]{2}", en):
+        if en and re.search(r"[a-zA-Z]{2}", en) and not re.search(r"[\u4e00-\u9fff]", en):
             return en
     except Exception:  # noqa: BLE001
         pass
-    return subject
+    raise RuntimeError(
+        "题材 %r 没翻成英文（ninfer 引擎 8091 可能没开）。"
+        "请启动 D:\\ninfer\\start-8g.bat，或改用英文描述，不要在离线词典里盲猜。" % subject)
 
 
 def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
-             width: int = 512, height: int = 512, verbose: bool = True) -> str:
-    """调 sd-cli 出图。返回 out_png 路径。\n\n    默认 512x512 = SD1.5 的原生尺寸，最稳；不要随手改成 2:1（见 to_frame 的说明）。\n    """
+             width: int = 512, height: int = 256, verbose: bool = True) -> str:
+    """调 sd-cli 出图。返回 out_png 路径。
+
+    默认 512x256 = OLED 的严格 2:1；trans帧只做等比缩放，不横向拉伸。
+    """
     if not available():
         raise RuntimeError("sd-cli 或模型不存在：%s / %s" % (CLI, MODEL))
     subject_en = _to_english(subject)
@@ -170,18 +218,11 @@ def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
 
 def to_frame(png: str, threshold: int = 120, fill: bool = True) -> bytes:
     """
-    图片 -> 1024 字节页格式帧：**自动裁到主体，再铺满 128x64**。
+    512x256 原图 -> 1024 字节页格式帧：**只等比缩放，绝不横向拉伸**。
 
-    【为什么不再固定按 2:1 生成】
-    SD1.5 只学过 512x512 方图，2:1 属于训练分布之外，宽画布会诱导它"填满宽度"
-    （实测冰激凌连出三个碗）。所以是 **512x512 出图 + 后处理裁切**。
-
-    【fill=True：非等比铺满】
-    旧版用 `min(126/cw, 60/ch)` 等比缩放：方图主体缩放后约 60x60，
-    在 128x64 屏上**左右各空 34 像素**（用户截图就是这个问题）。
-    现在改成宽高**分别缩放**到 124x60，把主体拉宽填满；
-    横向拉伸上限和 `img2oled.fit_frame` 一致（4.6 倍），细长主体也能铺满。
-    fill=False 保留旧行为（纯等比，供 agent 统一交给 Renderer 铺满，避免二次拉伸）。
+    fill=True （默认）：裁到墨迹外接框，再等比缩放到 124x60 区域内。
+    fill=False（--no-fill）：整张图直接等比缩到 128x64，不裁 bbox。
+    两条路都保持 2:1 宽高比——用户明确要求"让他画 512*256"，不要后期拉宽方图。
     """
     import img2oled
 
@@ -194,29 +235,22 @@ def to_frame(png: str, threshold: int = 120, fill: bool = True) -> bytes:
 
     # coloring-book 是"白底黑线"，所以线条 = 暗像素
     ink = bytearray(1 if v < threshold else 0 for v in gray)
-    xs = [x for y in range(h) for x in range(w) if ink[y * w + x]]
-    if not xs:
-        raise ValueError("整张图没有可画的内容（全白）")
-    ys = [y for y in range(h) for x in range(w) if ink[y * w + x]]
-    pad = 2
-    x0, x1 = max(0, min(xs) - pad), min(w - 1, max(xs) + pad)
-    y0, y1 = max(0, min(ys) - pad), min(h - 1, max(ys) + pad)
+    if fill:
+        xs = [x for y in range(h) for x in range(w) if ink[y * w + x]]
+        if not xs:
+            raise ValueError("整张图没有可画的内容（全白）")
+        ys = [y for y in range(h) for x in range(w) if ink[y * w + x]]
+        pad = 2
+        x0, x1 = max(0, min(xs) - pad), min(w - 1, max(xs) + pad)
+        y0, y1 = max(0, min(ys) - pad), min(h - 1, max(ys) + pad)
+    else:
+        x0, y0, x1, y1 = 0, 0, w - 1, h - 1
     cw, ch = x1 - x0 + 1, y1 - y0 + 1
 
-    # 目标尺寸：留 2 像素边，别贴死屏
+    # 等比缩放，取能放进目标框的最大倍率；不做任何非等比拉伸
     TARGET_W, TARGET_H = 124, 60
-    MAX_STRETCH = 4.6    # 与 img2oled.fit_frame 一致：细长主体也要能拉到满宽
-    if fill:
-        # 先按高度等比缩放，得到"不变形"的基准宽度
-        base_w = cw * (float(TARGET_H) / ch)
-        # 横向拉伸比：想把 base_w 拉到 TARGET_W，但最多 1.9 倍
-        sx = min(float(TARGET_W) / base_w, MAX_STRETCH) if base_w > 0 else 1.0
-        sx = max(1.0, sx)          # 主体本来就宽于屏时不要往回缩
-        ow = max(1, min(TARGET_W, int(base_w * sx)))
-        oh = TARGET_H
-    else:
-        scale = min(float(TARGET_W) / cw, float(TARGET_H) / ch)
-        ow, oh = max(1, int(cw * scale)), max(1, int(ch * scale))
+    scale = min(float(TARGET_W) / cw, float(TARGET_H) / ch)
+    ow, oh = max(1, int(cw * scale)), max(1, int(ch * scale))
 
     # ⚠ 先缩**灰度**再二值化，不能先二值化再缩：
     #   先二值化的话，块内墨迹过半就整块点亮，细线会糊成一片白块（实测汉堡变面饼）。
@@ -236,11 +270,12 @@ def to_frame(png: str, threshold: int = 120, fill: bool = True) -> bytes:
 
 def render(subject: str, steps: int = 18, seed: int = 11,
            keep_engine: bool = False, verbose: bool = True,
-           source_out: Optional[str] = None, fill: bool = True) -> bytes:
+           source_out: Optional[str] = None, fill: bool = True,
+           width: int = 512, height: int = 256) -> bytes:
     """
     一句话 -> 一帧。内部处理引擎让位与恢复。
 
-    source_out: 若给出路径，把**转点阵之前的 512x512 原图**复制一份过去，
+    source_out: 若给出路径，把**转点阵之前的 512x256 原图**复制一份过去，
     供网页对照显示。不传就不留（默认，避免堆磁盘）。
     """
     # ⚠ 翻译必须在停引擎**之前**：译名要走本机 27B，引擎一停就调不到。
@@ -251,7 +286,8 @@ def render(subject: str, steps: int = 18, seed: int = 11,
         stopped = stop_engine(verbose=verbose)
     try:
         tmp = os.path.join(tempfile.gettempdir(), "sd_oled.png")
-        generate(subject_en, tmp, steps=steps, seed=seed, verbose=verbose)
+        generate(subject_en, tmp, steps=steps, seed=seed,
+                 width=width, height=height, verbose=verbose)
         if source_out:
             import shutil
             shutil.copyfile(tmp, source_out)
@@ -273,7 +309,9 @@ def main() -> int:
     ap.add_argument("--steps", type=int, default=18)
     ap.add_argument("--threshold", type=int, default=120)
     ap.add_argument("--no-fill", action="store_true",
-                    help="用旧的等比缩放（两边留空），默认非等比铺满 128x64")
+                    help="整图等比缩放，不裁墨迹外接框（默认会裁 bbox 放大）")
+    ap.add_argument("--width", type=int, default=512, help="出图宽度，默认 512")
+    ap.add_argument("--height", type=int, default=256, help="出图高度，默认 256（2:1）")
     ap.add_argument("--keep-engine", action="store_true", help="不停引擎（内存够时用）")
     ap.add_argument("--send", metavar="HOST", help="UDP 发一帧到板子")
     ap.add_argument("--port", type=int, default=5000)
@@ -286,7 +324,8 @@ def main() -> int:
         stopped = stop_engine()
     try:
         png = prefix + ".src.png"
-        generate(subject_en, png, steps=args.steps, seed=args.seed)
+        generate(subject_en, png, steps=args.steps, seed=args.seed,
+                 width=args.width, height=args.height)
         frame = to_frame(png, threshold=args.threshold, fill=not args.no_fill)
     finally:
         if stopped:

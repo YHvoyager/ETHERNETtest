@@ -914,6 +914,7 @@ def svg_code_for(description: str, verbose: bool = True) -> Optional[str]:
             if verbose:
                 print("[agent] 模型没给出合法 SVG，走画布路径")
             return None
+    _remember_source(description, "svg", svg_text)
 
     tmp_svg = os.path.join(tempfile.gettempdir(),
                            "oled_%s.svg" % re.sub(r"\W+", "_", description)[:24])
@@ -1000,6 +1001,20 @@ def spec_code_for(description: str, verbose: bool = True) -> Optional[str]:
     return _svg_bits_code(_page_to_rows(frame), _motion_for(description))
 
 
+def _remember_source(description: str, kind: str, value: str) -> None:
+    """登记本次生图的原图，供网页右侧对照。失败绝不影响绘图主流程。"""
+    try:
+        import sources
+        if kind == "sd":
+            sources.save_image(description, value, "sd")
+        elif kind == "svg":
+            sources.save_svg(description, value)
+        else:
+            sources.save_code(description, value)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
     """
     本地 Stable Diffusion 出图路线：真的让模型画，再二值化成点阵。
@@ -1019,7 +1034,11 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
             print("[agent] 没装 sd-cli 或模型，跳过 SD 路线")
         return None
     try:
-        frame = sd_draw.render(description, verbose=verbose)
+        import os as _os
+        import tempfile as _tf
+        src_png = _os.path.join(_tf.gettempdir(), "sd_source_%s.png" % _os.getpid())
+        frame = sd_draw.render(description, verbose=verbose, source_out=src_png)
+        _remember_source(description, "sd", src_png)
     except Exception as e:  # noqa: BLE001
         if verbose:
             print("[agent] SD 出图失败（%s），走其他路径" % e)
@@ -1206,6 +1225,7 @@ def _code_for_canvas(description: str, use_cache: bool = True,
         path = save_cached(description, code)
         if verbose:
             print("[agent] 代码已缓存：%s" % path)
+    _remember_source(description, "code", code)
     return code
 
 

@@ -59,6 +59,7 @@ import hmac
 import json
 import os
 import queue
+import re
 import secrets
 import sys
 import threading
@@ -693,6 +694,42 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "Host 头不合法（防 DNS rebinding）"})
         if path == "/knowledge/page":
             return self._json(200, PAGER.state())
+
+        # 原图：按题材 hash 取，绝不存 last.png（踩过串图的坑，见 sources.py）
+        if path.startswith("/source/"):
+            import sources
+            import agent
+            import hashlib
+            import urllib.parse
+            key = path[len("/source/"):]
+            # 前端传来的是 URL 编码的**用户原话**（"画一只袋鼠"），
+            # 但 sources 存的是清洗后的题材（"一只袋鼠"）。必须先在后端清洗再算 key。
+            if len(key) != 12 or not re.fullmatch(r"[0-9a-f]{12}", key):
+                text = urllib.parse.unquote(key)
+                # 和存的时候走同一条路：先 dispatch 拿 arg（素材库命中会把
+                # "画一只袋鼠" 变成 "袋鼠"），再 _clean_subject，再算 key。
+                try:
+                    plan = dispatcher.dispatch(text, use_llm=CFG["use_llm"])
+                    subject = str(plan.get("arg") or text)
+                except Exception:  # noqa: BLE001
+                    subject = text
+                subject = agent._clean_subject(subject)
+                key = hashlib.sha1(subject.strip().encode("utf-8")).hexdigest()[:12]
+                # 兜底：也试一次不清洗的原文（少数路线存的是原文）
+                if sources.get(key) is None:
+                    alt = hashlib.sha1(text.strip().encode("utf-8")).hexdigest()[:12]
+                    if sources.get(alt) is not None:
+                        key = alt
+            meta = sources.get(key)
+            if meta is None:
+                return self._json(404, {"error": "没有这个原图"})
+            with open(meta["path"], "rb") as f:
+                data = f.read()
+            ext = os.path.splitext(meta["file"])[1].lower()
+            ctype = {".png": "image/png", ".svg": "image/svg+xml",
+                     ".py": "text/x-python; charset=utf-8"}.get(ext,
+                                                                "application/octet-stream")
+            return self._text(200, data, ctype)
 
         if path in ("/", "/index.html"):
             page = os.path.join(_HERE, "index.html")

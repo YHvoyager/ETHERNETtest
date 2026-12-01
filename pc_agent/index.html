@@ -109,6 +109,22 @@
     color: #04121f; font-weight: 600;
   }
 
+  /* ---- 原图对照 ---- */
+  .origbox {
+    margin-top: 12px; padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  #origWrap img {
+    display: block; width: 100%; height: auto;
+    border: 1px solid var(--line); border-radius: 6px;
+    background: #fff;               /* SD/SVG 都是白底，别让暗色主题把它反了 */
+  }
+  #origWrap pre {
+    max-height: 150px; overflow: auto; font-size: 11px; line-height: 1.4;
+    background: var(--bg); color: var(--dim);
+    border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+  }
+
   /* ---- 结果 ---- */
   #log { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; }
   .turn { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
@@ -211,6 +227,17 @@
                  style="width:70px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit">
           <span class="hint">秒</span>
           <button id="prevBtn">预览</button>
+        </div>
+
+        <!-- 原图对照：SD 的 512x512 源图 / ninfer 的 SVG 或代码 -->
+        <div class="origbox" id="origBox">
+          <div class="row" style="justify-content:space-between">
+            <span class="hint" id="origKind">原图（生图前的样子）</span>
+            <span class="hint" id="origSubject" style="font-size:11px"></span>
+          </div>
+          <div id="origWrap" style="margin-top:6px">
+            <div class="hint" style="padding:16px 4px">还没有原图。画点什么吧。</div>
+          </div>
         </div>
       </div>
     </div>
@@ -435,6 +462,7 @@ async function say(text) {
       //   预览框就一直停在上一句（鲸鱼）——用户以为"汉堡画成了鲸鱼"。
       //   这里会命中服务端的渲染缓存， ninfer 路线几乎 0 延迟。
       try { await renderInto(text); } catch (e) { /* 板子已经播了，预览失败不打扰 */ }
+      showSource(text);   // 素材库命中时不会写原图，这里保持上一次的对照即可
       return;
     }
 
@@ -567,6 +595,36 @@ function kvBlock(pairs) {
 // ---------------------------------------------------------------------------
 // 预览：POST /render 拿 PNG blob
 // ---------------------------------------------------------------------------
+// 原图对照：把**用户原话**交给后端算 key（后端会先 _clean_subject 去掉"画"字）。
+// 前端曾自己算 sha1，但用的是未清洗的原话，和后端存的 key 对不上 -> 404。
+let origSeq = 0;   // 防止旧请求后到、盖掉新图
+async function showSource(text) {
+  if (!text) return;
+  const seq = ++origSeq;
+  const url = "/source/" + encodeURIComponent(text.trim());
+  const wrap = $("origWrap");
+  try {
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok || seq !== origSeq) return;
+    const ct = r.headers.get("Content-Type") || "";
+    let node;
+    if (ct.startsWith("image/")) {
+      node = el("img");
+      node.alt = "原图";
+      node.src = url;
+    } else {
+      node = el("pre", "", await r.text());
+    }
+    wrap.replaceChildren(node);
+    $("origKind").textContent = ct.includes("png") ? "SD 原图（512×512，转点阵之前）"
+                              : ct.includes("svg") ? "SVG 原图（矢量，放大 6 倍）"
+                              : "画布代码（ninfer 写的）";
+    $("origSubject").textContent = text.trim().slice(0, 18);
+  } catch (e) {
+    // 没有原图是常态（比如素材库图标、命中旧缓存），别打扰用户
+  }
+}
+
 // 把一句话渲染到右边的预览框。send() 和「预览」按钮共用，避免两边行为不一致。
 async function renderInto(text) {
   const t = parseFloat($("pt").value) || 0;
@@ -578,6 +636,7 @@ async function renderInto(text) {
     $("preview").dataset.url = url;
     $("preview").style.display = "block";
     $("previewEmpty").style.display = "none";
+    showSource(text);       // 同步显示这次的原图（SD 原图 / SVG / 代码）
   } else {
     $("previewEmpty").textContent = blob.error || "这条不是画面请求";
     $("previewEmpty").style.display = "block";

@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Optional
 
 SD_DIR = r"D:\sd"
 CLI = os.path.join(SD_DIR, "sdcpu", "sd-cli.exe")
@@ -217,8 +218,14 @@ def to_frame(png: str, threshold: int = 120) -> bytes:
 
 
 def render(subject: str, steps: int = 18, seed: int = 11,
-           keep_engine: bool = False, verbose: bool = True) -> bytes:
-    """一句话 -> 一帧。内部处理引擎让位与恢复。"""
+           keep_engine: bool = False, verbose: bool = True,
+           source_out: Optional[str] = None) -> bytes:
+    """
+    一句话 -> 一帧。内部处理引擎让位与恢复。
+
+    source_out: 若给出路径，把**转点阵之前的 512x512 原图**复制一份过去，
+    供网页对照显示。不传就不留（默认，避免堆磁盘）。
+    """
     # ⚠ 翻译必须在停引擎**之前**：译名要走本机 27B，引擎一停就调不到。
     #   第一版把 stop_engine 放在前面，靠"端口还没完全关闭"侥幸成功，不可靠。
     subject_en = _to_english(subject)
@@ -228,6 +235,9 @@ def render(subject: str, steps: int = 18, seed: int = 11,
     try:
         tmp = os.path.join(tempfile.gettempdir(), "sd_oled.png")
         generate(subject_en, tmp, steps=steps, seed=seed, verbose=verbose)
+        if source_out:
+            import shutil
+            shutil.copyfile(tmp, source_out)
         frame = to_frame(tmp)
         if verbose:
             ink = sum(bin(b).count("1") for b in frame)

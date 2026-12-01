@@ -775,6 +775,23 @@ _SVG_PROMPT = """只输出一个 SVG 元素，不要解释，不要 markdown 代
 - **部件之间必须留 1~2 像素黑缝**（让形状不重叠，或用 stroke="#000" 的线切一刀），
   否则渲染出来会糊成一团、认不出是什么
 - 线宽至少 2 像素；关键识别特征要画得足够大
+- 只画 3~5 个形状；宁可少画，不要把小部件堆成噪点
+- 四足动物：一条躯干轮廓 + 4 条从躯干**下缘**伸出的腿，相邻腿间隔 ≥ 5px
+- 眼睛用**挖空**（fill="#000" 的小椭圆），不要画成方块
+- 所有部件要相互接触，不要悬浮散开
+
+示例（「一只猫」——照这个结构写，比例按题材调整）：
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 64" width="128" height="64">
+<rect width="128" height="64" fill="#000"/>
+<path d="M22 52 L22 40 Q22 30 33 30 L84 30 Q94 30 94 41 L94 52 Z" fill="#fff"/>
+<ellipse cx="101" cy="27" rx="14" ry="12" fill="#fff"/>
+<path d="M90 17 L87 6 L98 13 Z" fill="#fff"/>
+<path d="M109 17 L114 6 L115 15 Z" fill="#fff"/>
+<path d="M24 38 Q13 32 17 24" stroke="#fff" stroke-width="3" fill="none"/>
+<path d="M27 52 L31 60 M40 52 L40 60 M78 52 L78 60 M91 52 L87 60"
+      stroke="#fff" stroke-width="3"/>
+<ellipse cx="104" cy="25" rx="3" ry="4" fill="#000"/>
+</svg>
 
 要画的东西：「{description}」"""
 
@@ -982,6 +999,15 @@ def svg_code_for(description: str, verbose: bool = True) -> Optional[str]:
     if verbose:
         ink = sum(bin(b).count("1") for b in page)
         print("[agent] SVG -> 点阵 OK（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
+    if os.environ.get("OLED_AGENT_ENHANCE", "1") != "0":
+        try:
+            page = img2oled.enhance(page)      # 1px 线加粗、去孤点、填小洞
+            if verbose:
+                ink = sum(bin(b).count("1") for b in page)
+                print("[agent] 出图收拾后（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
+        except Exception as e:                 # noqa: BLE001
+            if verbose:
+                print("[agent] enhance 跳过（%s）" % e)
     # ⚠ fit=False：SVG 提示词要求的就是 viewBox 0 0 128 64、主体居中、高 40~58，
     #   已经是按整屏设计好的构图。再裁 bbox 非等比拉伸会把设计拆坏（用户反馈
     #   "ninfer 出的图质量差"就是这个）。只有 SD 的 512x256 才需要单独等比转换。
@@ -1145,6 +1171,14 @@ def code_for(description: str, use_cache: bool = True,
         force_sd = False
         explicit_new = False
     description = _clean_subject(description)
+
+    # 0) 画图路线选择（2026-12-01 增加）：默认回到"明天见老师"那版的老路线 ——
+    #    让模型直接写 make(c) 画布代码，不经过 SVG 光栅化、也不经过部件清单。
+    #    OLED_DRAW_ROUTE=canvas 老路线（默认） / svg 矢量路线 / spec 部件清单 / sd 强制 SD
+    route = (os.environ.get("OLED_DRAW_ROUTE", "canvas") or "canvas").strip().lower()
+    if route in ("canvas", "legacy", "old") and not (explicit_new or force_sd):
+        return _code_for_canvas(description, use_cache=use_cache, verbose=verbose)
+
     # 1) 本地 SD 出图：真的让模型画（约 50 秒，CPU）。
     # ⚠ 不能无条件走 SD：它会把本该 2 秒出图的需求全拖成 50 秒（踩过）。
     #   SD 的结果单独用 " #sd" 后缀缓存，免得和 ninfer 版本互相覆盖。
@@ -1197,11 +1231,27 @@ def code_for(description: str, use_cache: bool = True,
     return _code_for_canvas(description, use_cache=use_cache, verbose=verbose)
 
 
+def _is_baked(code: str) -> bool:
+    """判断这段代码是不是"烘焙位图"（SVG/部件清单/素材库的产物）。
+
+    老路线（模型直接写画布代码）和烘焙位图的观感完全不同；走老路线时必须
+    跳过这些缓存，否则用户看到的还是矢量版那一套。
+    """
+    if not code:
+        return False
+    return ("@fit-baked" in code) or ("_BITS" in code) or ("<svg" in code) \
+        or ("compose." in code) or ("icon_bitmaps" in code)
+
+
 def _code_for_canvas(description: str, use_cache: bool = True,
                      verbose: bool = True) -> str:
     """拿到一段能用的代码：先查缓存，再问 LLM，最后验证一遍。"""
     if use_cache:
         cached = load_cached(description)
+        if cached is not None and _is_baked(cached):
+            if verbose:
+                print("[agent] 缓存里是矢量/位图版，老路线跳过它，重新让模型画")
+            cached = None
         if cached is not None:
             if verbose:
                 print("[agent] 命中代码缓存：%s" % _cache_path(description))

@@ -228,6 +228,65 @@ def threshold_plain(gray, w, h, threshold=128):
     return bytearray(1 if v >= threshold else 0 for v in gray)
 
 
+def enhance(frame: bytes, w: int = 128, h: int = 64, thicken: bool = True,
+            fill_holes: bool = True, denoise: bool = True,
+            max_coverage: float = 0.30) -> bytes:
+    """
+    出图后的"收拾"一遍：1-bit 屏上最毁观感的是三件事——
+      1) 1 像素细线  → 在 0.96 英寸屏上直接看不见（先膨胀 1 圈）
+      2) 孤立单点    → 看起来像屏幕坏点（去掉）
+      3) 1 像素小洞  → 看起来像脏东西（填掉）
+    只做保守处理：覆盖率已经 >30% 的图不再膨胀，避免糊成一块。
+    """
+    on = bytearray(w * h)
+    for y in range(h):
+        page, bit = y >> 3, 1 << (y & 7)
+        base = page * w
+        for x in range(w):
+            if frame[base + x] & bit:
+                on[y * w + x] = 1
+
+    def neighbors(x, y):
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < w and 0 <= ny < h:
+                yield nx, ny
+
+    if denoise:                                  # 去孤立点（8 邻域全黑）
+        drop = [i for i in range(w * h) if on[i] and not any(on[ny * w + nx] for nx, ny in neighbors(i % w, i // w))]
+        for i in drop:
+            on[i] = 0
+
+    if thicken:
+        lit = sum(on)
+        if lit / float(w * h) <= max_coverage:
+            grown = bytearray(on)
+            for y in range(h):
+                for x in range(w):
+                    if on[y * w + x]:
+                        continue
+                    lit_nb = sum(1 for nx, ny in neighbors(x, y) if on[ny * w + nx])
+                    if lit_nb >= 2:              # 跨在两条线之间才补，避免整圈外扩成胖子
+                        grown[y * w + x] = 1
+            on = grown
+
+    if fill_holes:                               # 填 1 像素小洞
+        for y in range(1, h - 1):
+            for x in range(1, w - 1):
+                i = y * w + x
+                if not on[i] and sum(1 for nx, ny in neighbors(x, y) if on[ny * w + nx]) >= 7:
+                    on[i] = 1
+
+    out = bytearray(w * ((h + 7) // 8))
+    for y in range(h):
+        page, bit = y >> 3, 1 << (y & 7)
+        base = page * w
+        for x in range(w):
+            if on[y * w + x]:
+                out[base + x] |= bit
+    return bytes(out)
+
+
 def pack_pages(on, w, h) -> bytes:
     """
     打包成 SSD1306 页格式：1024 字节 = 8 页 x 128 列，每字节是该列 8 个像素，

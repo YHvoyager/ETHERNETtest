@@ -164,3 +164,6 @@ pc_agent/.api_key
 !*.ioc
 !*.ld
 !*.s
+
+# 本地调试图（SD/骨骼动画的实验产物，不入库）
+pc_agent/preview/

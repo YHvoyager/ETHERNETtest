@@ -858,7 +858,11 @@ def _fit_rows(rows: bytes, target_w: int = 124, target_h: int = 60) -> bytes:
 _MOTION_RULES = (
     ("sway", ("摇晃", "摇摆", "左右", "摆")),
     ("pulse", ("闪烁", "闪一下", "呼吸灯", "闪")),
-    ("bob", ("浮动", "飘", "呼吸", "上下", "动图", "动起来")),
+    # "会动的自行车" / "正在移动的云朵" 这类描述以前匹配不到，结果出来是静态图。
+    # 这里的 bob 只是整体微动；部件级动画（轮子转）本地 27B 写画布代码质量太差，
+    # 实测会画出轮子超出屏幕、重复填充的图，所以宁可用稳定的整体微动。
+    ("bob", ("浮动", "飘", "呼吸", "上下", "动图", "动起来",
+             "会动", "在动", "能动", "移动", "转动", "滚动")),
     ("none", ("静止", "别动", "不要动")),
 )
 
@@ -899,7 +903,7 @@ def _bits_anim_code(bits: bytes, motion: str = "bob", fit: bool = True) -> str:
     else:
         body = "    dy = int(round(2.5 * math.sin(t * 2.2)))\n    c.blit(0, dy, 128, 64, _BITS)"
     head = ("# @fit-baked 生成画面：已裁到主体铺满 128x64（运动在原位）\n" if fit
-            else "# @fit-baked 生成画面：512x256 等比转点阵，未做横向拉伸\n")
+            else "# @fit-baked 生成画面：按 128x64 原构图，未做拉伸\n")
     return (head +
             'import math\n\n'
             '# 由位图 + 运动模板生成（128x64 1bit，按行 MSB）\n'
@@ -922,7 +926,7 @@ def _svg_bits_code(bits: bytes, motion: Optional[str] = None,
         bits = _fit_rows(bits)
     lit = "".join("\\x%02x" % b for b in bits)
     head = ("# @fit-baked 生成画面：已裁到主体铺满 128x64（运动在原位）\n" if fit
-            else "# @fit-baked 生成画面：512x256 等比转点阵，未做横向拉伸\n")
+            else "# @fit-baked 生成画面：按 128x64 原构图，未做拉伸\n")
     return (head +
             '# 由 SVG 光栅化而来（128x64 1bit，按行 MSB）\n'
             '_BITS = b"%s"\n\n\n'
@@ -978,7 +982,10 @@ def svg_code_for(description: str, verbose: bool = True) -> Optional[str]:
     if verbose:
         ink = sum(bin(b).count("1") for b in page)
         print("[agent] SVG -> 点阵 OK（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
-    return _svg_bits_code(_page_to_rows(page), _motion_for(description))
+    # ⚠ fit=False：SVG 提示词要求的就是 viewBox 0 0 128 64、主体居中、高 40~58，
+    #   已经是按整屏设计好的构图。再裁 bbox 非等比拉伸会把设计拆坏（用户反馈
+    #   "ninfer 出的图质量差"就是这个）。只有 SD 的 512x256 才需要单独等比转换。
+    return _svg_bits_code(_page_to_rows(page), _motion_for(description), fit=False)
 
 
 _SPEC_PROMPT = """把一句话变成部件清单，只输出一行 JSON。
@@ -1043,7 +1050,8 @@ def spec_code_for(description: str, verbose: bool = True) -> Optional[str]:
     if verbose:
         print("[agent] 部件清单：%s + %s"
               % ("/".join(layers), "/".join(spec.get("decor", [])) or "无装饰"))
-    return _svg_bits_code(_page_to_rows(frame), _motion_for(description))
+    # 同 SVG 路线：compose 也是按 128x64 整屏摆位的，不要再 fit 拉伸
+    return _svg_bits_code(_page_to_rows(frame), _motion_for(description), fit=False)
 
 
 def _remember_source(description: str, kind: str, value: str) -> None:
@@ -1287,9 +1295,10 @@ def _code_for_canvas(description: str, use_cache: bool = True,
         if verbose:
             print("[agent] 代码已缓存：%s" % path)
     _remember_source(description, "code", code)
-    # 打标记：让 sandbox.Renderer 渲染后裁到主体铺满（素材库的手工图标没这标记）
-    if not code.startswith("# @fit"):
-        code = "# @fit 生成画面：渲染后裁到主体铺满 128x64\n" + code
+    # ⚠ 不再打 "# @fit"：画布代码的构图是模型在 128x64 上自己排的，
+    #   留白、背景、多部件相对位置都是画面的一部分。再裁 bbox 非等比拉伸
+    #   会把构图拆坏（用户反馈"ninfer 出的图质量差"）。
+    #   需要铺满的是 SD 的 512x256 转点阵，那条路已在 sd_code_for 里单独处理。
     return code
 
 

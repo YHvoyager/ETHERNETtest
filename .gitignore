@@ -134,6 +134,8 @@ venv/
 # LLM 写完代码会缓存到这里。缓存是"越用越好用"的实现，
 # 但它随本机环境变化（换 key、换模型会重写），不适合进版本库。
 pc_agent/code_cache/
+# 每次生图的"原图"对照数据：运行时生成，按题材 hash 存，随用随长
+pc_agent/sources/
 # 调试时渲染出来的预览图 / 字符画转存
 eyes_preview.png
 *_preview.png

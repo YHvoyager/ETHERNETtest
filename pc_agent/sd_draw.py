@@ -154,6 +154,25 @@ _MEASURE_PREFIX = re.compile(
     r"^一?(只|条|个|幅|张|架|辆|艘|座|台|盏|块|根|支|枝|颗|粒|株|棵|朵|匹|头|群|片|"
     r"把|顶|间|扇|堵|册|本|盘|碗|杯|壶|桶|盒|包|瓶|罐|袋|箱|卷|束|堆|排|组|套|份|件)\s*")
 
+# "呈现奔跑姿势的小猫" 这类描述：词典整句不会命中，但能拆成「名词 + 姿态」。
+# ⚠ 分开存裸名词（不带默认姿态），否则会拼出 "cat lying down, running" 这种矛盾提示词。
+_ZH_NOUN = {
+    "小猫": "a small cat", "猫": "a cat", "猫咪": "a cat",
+    "小狗": "a small dog", "狗": "a dog", "小狗崽": "a puppy", "狗崽": "a puppy",
+    "兔子": "a rabbit", "马": "a horse", "大象": "an elephant", "袋鼠": "a kangaroo",
+    "树懒": "a sloth", "老鼠": "a mouse", "牛": "a cow", "羊": "a sheep", "猪": "a pig",
+    "青蛙": "a frog", "狮子": "a lion", "老虎": "a tiger", "熊猫": "a panda",
+    "狐狸": "a fox", "鸟": "a bird", "小鸡": "a chick", "鸭子": "a duck",
+    "鲸鱼": "a whale", "海豚": "a dolphin", "鲨鱼": "a shark", "鱼": "a fish",
+}
+_POSE_EN = (
+    ("打哈欠", "yawning"), ("奔跑", "running in full stride, side view"),
+    ("跑步", "running"), ("跑", "running"), ("跳跃", "jumping"), ("跳", "jumping"),
+    ("坐着", "sitting"), ("坐", "sitting"), ("站着", "standing"), ("站", "standing"),
+    ("飞", "flying"), ("游", "swimming"), ("睡觉", "sleeping"), ("睡", "sleeping"),
+    ("吃", "eating"), ("追", "chasing"), ("摇", "wagging its tail"), ("走", "walking"),
+)
+
 
 def _to_english(subject: str) -> str:
     """
@@ -174,6 +193,15 @@ def _to_english(subject: str) -> str:
     for k, v in _ZH_EN.items():
         if key.startswith(k) and len(key) - len(k) <= 2:
             return v
+
+    # 「呈现奔跑姿势的小猫」-> 裸名词 + 姿态，离线拼装，不依赖 8091
+    # 只剥外壳「呈现/姿势的」，保留中间的姿态词（奔跑/跳跃…）
+    compact = re.sub(r"呈现|姿势的|正在", "", key).strip().rstrip("的")
+    pose = next((en for zh, en in _POSE_EN if zh in compact), None)
+    if pose:
+        for zh, noun in sorted(_ZH_NOUN.items(), key=lambda kv: -len(kv[0])):
+            if zh in compact:
+                return "%s, %s" % (noun, pose)
 
     try:
         import agent

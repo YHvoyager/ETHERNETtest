@@ -3461,3 +3461,22 @@ CLI 直出的 `to_frame(fill=True)` 同步把拉伸上限提到 4.6（48.4% → 
   - `seed 7` → 灰底、猫被裁掉头尾；
   - `lying down in profile`（seed 11）→ **侧躺小猫，占满宽度，形状正常**，保留。
 - 清掉 `小猫__sd_` 缓存，避免再命中靴子图。
+
+### 2026-12-01（续 6）— 带姿态的描述报 LLMError 10061
+
+用户试"现画一个呈现奔跑姿势的小猫"，前端报 `LLMError 10061 / 127.0.0.1:8091`。
+链路是：SD 译名没命中整句词典 → 8091 没开 → `_to_english` 失败 →
+`sd_code_for` **静默返回 None** → `code_for` 回退 ninfer → 才暴露 LLM 连接错。
+用户选的是 SD，看到的却是 ninfer 的错，完全误导。
+
+**修复**
+1. `_to_english` 增加离线拼装：剥「呈现/姿势的/正在」外壳，保留姿态词，
+   用 `_ZH_NOUN`（裸名词）+ `_POSE_EN`（奔跑/跳/坐/吃/打哈欠…）组合。
+   ⚠ 不能把整句外壳连同姿态词一起 `re.sub` 掉，否则 compact 里只剩"小猫"，姿态丢失。
+   实测（强制 LLM 失败）：`呈现奔跑姿势的小猫 -> a small cat, running in full stride, side view`。
+2. `sd_code_for(strict=force_sd)`：用户明确选 SD 时，出图失败直接抛
+   `RuntimeError("SD 出图失败：...")`，**不再静默回退 ninfer**；auto 模式保留回退。
+3. `_validate_code` 失败在 strict 下同样抛出，避免白屏。
+
+**教训**：引擎没开是常态（沙箱启动的进程会被回收），SD 路线必须能在无 LLM 时工作；
+而且"失败后回退"不能掩盖用户明确选择的引擎，否则报错指向错误的组件。

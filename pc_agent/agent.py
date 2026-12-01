@@ -1060,7 +1060,8 @@ def _remember_source(description: str, kind: str, value: str) -> None:
         pass
 
 
-def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
+def sd_code_for(description: str, verbose: bool = True,
+                strict: bool = False) -> Optional[str]:
     """
     本地 Stable Diffusion 出图路线：真的让模型画，再二值化成点阵。
 
@@ -1072,11 +1073,16 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
         return None
     try:
         import sd_draw
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if strict:
+            raise RuntimeError("SD 模块加载失败：%s" % e) from e
         return None
     if not sd_draw.available():
         if verbose:
             print("[agent] 没装 sd-cli 或模型，跳过 SD 路线")
+        if strict:
+            raise RuntimeError("没装 sd-cli 或模型：%s / %s"
+                               % (sd_draw.CLI, sd_draw.MODEL))
         return None
     try:
         import os as _os
@@ -1089,7 +1095,12 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
         _remember_source(description, "sd", src_png)
     except Exception as e:  # noqa: BLE001
         if verbose:
-            print("[agent] SD 出图失败（%s），走其他路径" % e)
+            print("[agent] SD 出图失败（%s）" % e)
+        # 用户明确选了 SD 引擎时，绝不能悄悄回退到 ninfer：
+        # 8091 没开时会甩出 "LLMError 10061"，用户以为是网络坏了，
+        # 实际是译名/出图失败。strict 下把真正的 SD 原因抛给前端。
+        if strict:
+            raise RuntimeError("SD 出图失败：%s" % e) from e
         return None
     # SD 素材默认让它轻微浮动（纯静态图标在 OLED 上显得死板）；
     # 说"静止/别动"可以关掉。
@@ -1134,7 +1145,7 @@ def code_for(description: str, use_cache: bool = True,
             cached_sd = load_cached(description + " #sd")
             if cached_sd is not None:
                 return cached_sd
-        sd_code = sd_code_for(description, verbose=verbose)
+        sd_code = sd_code_for(description, verbose=verbose, strict=force_sd)
         if sd_code:
             try:
                 _validate_code(sd_code)
@@ -1143,7 +1154,9 @@ def code_for(description: str, use_cache: bool = True,
                 return sd_code
             except SandboxError as e:
                 if verbose:
-                    print("[agent] SD 版渲染失败（%s），继续尝试下一条路" % e)
+                    print("[agent] SD 版渲染失败（%s）" % e)
+                if force_sd:
+                    raise RuntimeError("SD 版渲染失败：%s" % e) from e
 
     # 2) 部件清单路线：模型只选部件（约 1~2 秒、几十 token），几何由 compose.py 算。
     #    只对堆叠类题材生效（见 _STACK_WORDS），别的题材直接跳过。

@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Optional
 
@@ -33,6 +34,21 @@ SD_DIR = r"D:\sd"
 CLI = os.path.join(SD_DIR, "sdcpu", "sd-cli.exe")
 MODEL = os.path.join(SD_DIR, "sd15-q8.gguf")
 BAT = r"D:\ninfer\start-8g.bat"
+
+# ⚠ 全局串行锁：api.py 是 ThreadingHTTPServer，两个"现画"请求并发进来会
+#   各起一个 sd-cli，每个吃 1.37 GB 权重 —— 叠加必然 RAM weight capacity exceeded。
+#   实测 2026-12-01 20:00 那次：进度走到 5/18 后又冒出 load_backend:，
+#   就是第二个进程启动的日志。锁必须罩住「停引擎→出图→转点阵→拉引擎」整个周期，
+#   只锁 generate() 不够（两个请求的停/起引擎动作仍会互相打架）。
+_SD_LOCK = threading.Lock()
+
+# 引擎恢复定时器：SD 出图期间引擎必须保持停止。每个请求结束后不立刻拉起，
+# 而是重置一个 20 秒的空闲计时器；连续出图时计时器不断被推后，全程不再启停引擎。
+# 实测 2026-12-01：前一个请求 finally 拉起 ninfer（5.5 GB 权重），
+# 下一个请求立刻停它，权重加载/释放和 sd-cli 抢内存 -> "RAM graph capacity exceeded"。
+_ENGINE_TIMER: Optional[threading.Timer] = None
+_ENGINE_TIMER_LOCK = threading.Lock()
+_ENGINE_IDLE_SECONDS = 20.0
 
 # 提示词模板：**必须**是 coloring-book 硬描边风格。
 # 实测：写 "black outline icon" 出抽象色块；写 "black ink line drawing" 出铅笔素描
@@ -84,15 +100,72 @@ def _engine_pid():
 def stop_engine(verbose=True):
     pid = _engine_pid()
     if not pid:
-        return False
-    subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True, timeout=15)
-    if verbose:
-        print("[sd] 引擎已停（pid %s），腾出内存给 SD" % pid)
-    # ⚠ 2 秒不够：27B 的 5.5 GB 权重是异步释放的，taskkill 返回后内存还在。
-    #   实测 19:53 那次失败就是"Requested 1.37GB / available 1.18GB"，
-    #   引擎刚停 2 秒就开跑。等到可用内存 >= 2.0 GB 再放行，最多等 30 秒。
-    _wait_for_ram(min_gb=2.0, timeout=30, verbose=verbose)
+        # ⚠ 端口没监听 ≠ 内存已释放。上一次 SD 请求 finally 里拉起的 ninfer
+        #   可能还在加载权重（端口未监听但进程在吃 5.5 GB）。必须按进程名清。
+        killed = _kill_ninfer_process(verbose=verbose)
+        if not killed:
+            return False
+    else:
+        subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True, timeout=15)
+        if verbose:
+            print("[sd] 引擎已停（pid %s），腾出内存给 SD" % pid)
+    # ⚠ 关键：等 8091 端口真正关闭。taskkill 只是发信号，进程退出 + 5.5 GB
+    #   权重 munmap 是异步的；sd-cli 启动时按当时内存算 graph 预算，
+    #   如果引擎还在退，预算就是 0 —— 报错 "RAM graph capacity exceeded"。
+    _wait_port_closed(8091, timeout=30, verbose=verbose)
+    # 再等系统可用内存到 4.0 GB：ninfer 权重 5.5 GB 完全释放后自然会到。
+    _wait_for_ram(min_gb=4.0, timeout=30, verbose=verbose)
     return True
+
+
+def _kill_ninfer_process(verbose: bool = True) -> bool:
+    """按进程名清掉 ninfer-serve.exe（端口还没监听但进程在加载权重时也清）。"""
+    try:
+        raw = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq infer-serve.exe", "/FO", "CSV"],
+            capture_output=True, timeout=10).stdout
+    except Exception:  # noqa: BLE001
+        return False
+    text = (raw or b"").decode("utf-8", "replace")
+    if '"infer-serve.exe"' not in text:
+        return False
+    killed = False
+    for line in text.splitlines()[1:]:
+        parts = [p.strip('"') for p in line.split(",")]
+        if len(parts) < 2 or not parts[1].isdigit():
+            continue
+        if verbose:
+            print("[sd] 清掉 ninfer-serve（pid %s，端口可能还没监听）" % parts[1])
+        subprocess.run(["taskkill", "/F", "/PID", parts[1]],
+                       capture_output=True, timeout=10)
+        killed = True
+    return killed
+
+
+def _wait_port_closed(port: int, timeout: float, verbose: bool = True) -> bool:
+    """等端口不再 LISTEN（引擎进程真的退干净）。"""
+    import socket as _s
+    import time as _t
+    deadline = _t.time() + timeout
+    while True:
+        s = _s.socket()
+        s.settimeout(0.3)
+        try:
+            s.connect(("127.0.0.1", port))
+            closed = False
+        except OSError:
+            closed = True
+        finally:
+            s.close()
+        if closed:
+            if verbose:
+                print("[sd] 端口 %d 已关闭，引擎内存可释放" % port)
+            return True
+        if _t.time() >= deadline:
+            if verbose:
+                print("[sd] 端口 %d 等待 %.0f 秒仍未关闭，继续（可能报错）" % (port, timeout))
+            return False
+        _t.sleep(1)
 
 
 def _available_ram_gb() -> float:
@@ -158,14 +231,19 @@ def _kill_stale_sdcli(verbose: bool = True) -> None:
                        capture_output=True, timeout=10)
 
 
-def start_engine(verbose=True):
+def start_engine(verbose=True, delay: float = 0.0):
     """
     后台把引擎拉回来。
 
     ⚠ 必须用 `cmd /c start` 做**真正的脱离**：直接 Popen(bat) 即使加了
     DETACHED_PROCESS，父进程（api.py 或测试脚本）一退出，引擎也跟着被收走
     —— 表现为"弹了一下就没了，8091 又变 000"。踩过一次。
+
+    delay: 延迟若干秒再拉起。用于"后面还有排队的 SD 请求"时推迟，
+           避免刚拉起就被下一个请求杀掉、权重加载和清理互相打架。
     """
+    if delay > 0:
+        time.sleep(delay)
     if _engine_pid():
         return False
     subprocess.Popen(["cmd", "/c", "start", "", BAT],
@@ -300,7 +378,7 @@ def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
     # 清掉上一轮失败残留的 sd-cli：它占 1.4~1.8 GB，不清下一次必挂。
     _kill_stale_sdcli(verbose=verbose)
     # 等内存够 2 GB：ninfer 停掉后权重是异步释放的，2 秒远远不够。
-    _wait_for_ram(min_gb=2.0, timeout=30, verbose=verbose)
+    _wait_for_ram(min_gb=4.0, timeout=30, verbose=verbose)
     subject_en = _to_english(subject)
     if verbose and subject_en != subject:
         print("[sd] 提示词译名：%s -> %s" % (subject, subject_en))
@@ -412,27 +490,30 @@ def render(subject: str, steps: int = 18, seed: int = 11,
     source_out: 若给出路径，把**转点阵之前的 512x256 原图**复制一份过去，
     供网页对照显示。不传就不留（默认，避免堆磁盘）。
     """
-    # ⚠ 翻译必须在停引擎**之前**：译名要走本机 27B，引擎一停就调不到。
-    #   第一版把 stop_engine 放在前面，靠"端口还没完全关闭"侥幸成功，不可靠。
-    subject_en = _to_english(subject)
-    stopped = False
-    if not keep_engine:
-        stopped = stop_engine(verbose=verbose)
-    try:
-        tmp = os.path.join(tempfile.gettempdir(), "sd_oled.png")
-        generate(subject_en, tmp, steps=steps, seed=seed,
-                 width=width, height=height, verbose=verbose)
-        if source_out:
-            import shutil
-            shutil.copyfile(tmp, source_out)
-        frame = to_frame(tmp, fill=fill)
-        if verbose:
-            ink = sum(bin(b).count("1") for b in frame)
-            print("[sd] 点阵 OK（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
-        return frame
-    finally:
-        if stopped:
-            start_engine(verbose=verbose)
+    # ⚠ 全局串行：同一时刻只允许一个 SD 出图周期（见 _SD_LOCK 注释）。
+    #   后来的请求在锁上排队，不会和前一个抢内存。
+    with _SD_LOCK:
+        # ⚠ 翻译必须在停引擎**之前**：译名要走本机 27B，引擎一停就调不到。
+        #   第一版把 stop_engine 放在前面，靠"端口还没完全关闭"侥幸成功，不可靠。
+        subject_en = _to_english(subject)
+        stopped = False
+        if not keep_engine:
+            stopped = stop_engine(verbose=verbose)
+        try:
+            tmp = os.path.join(tempfile.gettempdir(), "sd_oled.png")
+            generate(subject_en, tmp, steps=steps, seed=seed,
+                     width=width, height=height, verbose=verbose)
+            if source_out:
+                import shutil
+                shutil.copyfile(tmp, source_out)
+            frame = to_frame(tmp, fill=fill)
+            if verbose:
+                ink = sum(bin(b).count("1") for b in frame)
+                print("[sd] 点阵 OK（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
+            return frame
+        finally:
+            if stopped:
+                start_engine(verbose=verbose)
 
 
 def main() -> int:

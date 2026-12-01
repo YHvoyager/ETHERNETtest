@@ -37,7 +37,7 @@ BAT = r"D:\ninfer\start-8g.bat"
 # 提示词模板：**必须**是 coloring-book 硬描边风格。
 # 实测：写 "black outline icon" 出抽象色块；写 "black ink line drawing" 出铅笔素描
 # （有阴影，二值化后糊成黑块）；只有 coloring book 这套能在 1bpp 下站住。
-PROMPT = ("a single {subject}, full body, side view, coloring book page style, "
+PROMPT = ("one object: {subject}, full body, side view, coloring book page style, "
           "thick black outlines only, white interior, unfilled shapes, no shading, "
           "plain white background, one object, centered, simple cartoon")
 # 负向必须压住 SD1.5 在宽画布上的两大毛病：**复制主体**和**到处撒装饰**
@@ -88,8 +88,74 @@ def stop_engine(verbose=True):
     subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True, timeout=15)
     if verbose:
         print("[sd] 引擎已停（pid %s），腾出内存给 SD" % pid)
-    time.sleep(2)
+    # ⚠ 2 秒不够：27B 的 5.5 GB 权重是异步释放的，taskkill 返回后内存还在。
+    #   实测 19:53 那次失败就是"Requested 1.37GB / available 1.18GB"，
+    #   引擎刚停 2 秒就开跑。等到可用内存 >= 2.0 GB 再放行，最多等 30 秒。
+    _wait_for_ram(min_gb=2.0, timeout=30, verbose=verbose)
     return True
+
+
+def _available_ram_gb() -> float:
+    try:
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+        return float(st.ullAvailPhys) / (1024 ** 3)
+    except Exception:  # noqa: BLE001
+        return -1.0
+
+
+def _wait_for_ram(min_gb: float, timeout: float, verbose: bool = True) -> bool:
+    """轮询可用物理内存，够用就立刻返回；超时返回 False（仍继续，交给 sd-cli 报错）。"""
+    import time as _t
+    deadline = _t.time() + timeout
+    while True:
+        avail = _available_ram_gb()
+        if avail >= min_gb or avail < 0:
+            if verbose:
+                print("[sd] 可用内存 %.2f GB，开始出图" % avail)
+            return True
+        if _t.time() >= deadline:
+            if verbose:
+                print("[sd] 等待 %.0f 秒后仍只有 %.2f GB（目标 %.1f GB），继续尝试"
+                      % (timeout, avail, min_gb))
+            return False
+        _t.sleep(1)
+
+
+def _kill_stale_sdcli(verbose: bool = True) -> None:
+    """清掉上一次失败后残留的 sd-cli —— 它占着 1.4~1.8 GB，会让下一次必定内存不足。"""
+    try:
+        raw = subprocess.run(["tasklist", "/FI", "IMAGENAME eq sd-cli.exe", "/FO", "CSV"],
+                             capture_output=True, timeout=10).stdout
+    except Exception:  # noqa: BLE001
+        return
+    text = (raw or b"").decode("utf-8", "replace")
+    if '"sd-cli.exe"' not in text:
+        return
+    # tasklist CSV: "sd-cli.exe","11840",...
+    for line in text.splitlines()[1:]:
+        parts = [p.strip('"') for p in line.split(",")]
+        if len(parts) < 2 or not parts[1].isdigit():
+            continue
+        pid = parts[1]
+        if verbose:
+            print("[sd] 清掉残留 sd-cli（pid %s）" % pid)
+        subprocess.run(["taskkill", "/F", "/PID", pid],
+                       capture_output=True, timeout=10)
 
 
 def start_engine(verbose=True):
@@ -231,9 +297,15 @@ def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
     """
     if not available():
         raise RuntimeError("sd-cli 或模型不存在：%s / %s" % (CLI, MODEL))
+    # 清掉上一轮失败残留的 sd-cli：它占 1.4~1.8 GB，不清下一次必挂。
+    _kill_stale_sdcli(verbose=verbose)
+    # 等内存够 2 GB：ninfer 停掉后权重是异步释放的，2 秒远远不够。
+    _wait_for_ram(min_gb=2.0, timeout=30, verbose=verbose)
     subject_en = _to_english(subject)
     if verbose and subject_en != subject:
         print("[sd] 提示词译名：%s -> %s" % (subject, subject_en))
+    # ⚠ subject_en 自带冠词（a hamburger...），PROMPT 不能再写 "a single {subject}"，
+    #   否则拼出 "a single a hamburger"，实测这正是画歪的诱因之一。
     cmd = [CLI, "-m", MODEL,
            "-p", PROMPT.format(subject=subject_en),
            "-n", NEGATIVE,
@@ -246,11 +318,33 @@ def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
     if os.path.exists(out_png):
         os.remove(out_png)
     t0 = time.time()
-    proc = subprocess.run(cmd, capture_output=True, timeout=900)  # 不要 text=True：sd-cli 输出含 GBK 字节，解码会崩
+    # ⚠ 用 Popen 而不是 run：sd-cli 在权重加载失败时可能卡住不退出，
+    #   run 虽然有 timeout，但异常路径下进程可能变成孤儿继续占 1.6 GB。
+    #   这里显式 kill，保证失败也不留残留。
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = proc.communicate(timeout=900)  # 不要 text=True：输出含 GBK 字节
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        raise RuntimeError("sd-cli 超时（>900 秒），已强制结束进程")
+    except BaseException:
+        proc.kill()
+        proc.communicate()
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
     if proc.returncode != 0 or not os.path.exists(out_png):
-        tail = (proc.stdout or b"")[-400:] + (proc.stderr or b"")[-400:]
-        raise RuntimeError("sd-cli 没出图（rc=%s）：%s"
-                           % (proc.returncode, tail.decode("utf-8", "replace")))
+        tail = (out or b"")[-400:] + (err or b"")[-400:]
+        msg = tail.decode("utf-8", "replace")
+        if "RAM weight capacity exceeded" in msg or "capacity exceeded" in msg:
+            msg = ("内存不足（sd-cli 需要约 1.4 GB，当前可用 %.2f GB）。"
+                   "已自动清理残留 sd-cli 并等内存释放 30 秒仍不够；"
+                   "请关掉 PowerPoint / 抖音 / 多余 Edge 标签页再试。原始错误：%s"
+                   % (_available_ram_gb(), msg))
+        raise RuntimeError("sd-cli 没出图（rc=%s）：%s" % (proc.returncode, msg))
     if verbose:
         print("[sd] 出图 %.0fs -> %s" % (time.time() - t0, out_png))
     return out_png

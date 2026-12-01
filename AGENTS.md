@@ -3480,3 +3480,23 @@ CLI 直出的 `to_frame(fill=True)` 同步把拉伸上限提到 4.6（48.4% → 
 
 **教训**：引擎没开是常态（沙箱启动的进程会被回收），SD 路线必须能在无 LLM 时工作；
 而且"失败后回退"不能掩盖用户明确选择的引擎，否则报错指向错误的组件。
+
+### 2026-12-01（续 7）— `RAM weight capacity exceeded` 复发：残留 sd-cli 吃内存
+
+用户刚拉起 ninfer + 助手后点 SD 画汉堡，报 `Requested 1466758432, 1317851136 available`。
+
+**证据链**：当时 sd-cli PID 34984（19:53:15）仍活、占 **1639 MB**，是上一次失败后卡住没退的孤儿；
+另外 8765 有**两个 api.py**（我用绝对路径启的 28840 + 用户自己启的 19560），端口双监听。
+清掉残留后可用内存从 2.24 GB 回到 4.02 GB，`stop_engine` 返回时 ninfer 权重还没释放完也是叠加因素。
+
+**修复**
+1. `stop_engine()`：`time.sleep(2)` → `_wait_for_ram(min_gb=2.0, timeout=30)`，
+   用 `ctypes.GlobalMemoryStatusEx` 真读可用物理内存，够 2 GB 才放行（27B 的 5.5 GB 是异步释放的）。
+2. `generate()`：出图前 `_kill_stale_sdcli()` 清残留；`subprocess.run` → `Popen` + `communicate(timeout)`，
+   超时/异常/非 0 退出都在 `finally` 里 `kill()`，失败绝不留孤儿。
+   RAM 不足的报错改成中文可操作提示（关 PowerPoint/Edge/抖音...），不再甩一坨 C++ 日志。
+3. `PROMPT`：`"a single {subject}"` → `"one object: {subject}"`，
+   修掉 `"a single a hamburger"` 这种重复冠词（词典返回的短语自带冠词）。
+
+**验证**：`python sd_draw.py "一个汉堡" -o preview/burger_fix` → 51 秒成功，原图是正常汉堡；
+跑完 `sd-cli` 无残留，内存 4.02 GB。同时关掉我启的重复 api.py，只留用户自己启的 19560。

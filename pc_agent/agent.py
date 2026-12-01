@@ -827,6 +827,30 @@ def _page_to_rows(page: bytes) -> bytes:
     return bytes(out)
 
 
+def _rows_to_page(rows: bytes) -> bytes:
+    """Canvas.blit 的行格式 -> SSD1306 页格式（`_page_to_rows` 的逆运算）。
+
+    ⚠ 把 `fit_frame()` 直接喂给 `_BITS` 是错的：它按页格式解码，
+    行格式会被当成"整屏都是点"，铺完反而全亮。必须先转页格式。
+    """
+    out = bytearray(128 * 64 // 8)
+    for y in range(64):
+        base, sh = (y >> 3) * 128, y & 7
+        row = y * 16
+        for x in range(128):
+            if (rows[row + (x >> 3)] >> (7 - (x & 7))) & 1:
+                out[base + x] |= 1 << sh
+    return bytes(out)
+
+
+def _fit_rows(rows: bytes, target_w: int = 124, target_h: int = 60) -> bytes:
+    """把 Canvas 行格式位图铺满，并保持行格式不变。"""
+    import img2oled
+    page = img2oled.fit_frame(_rows_to_page(rows),
+                              target_w=target_w, target_h=target_h)
+    return _page_to_rows(page)
+
+
 # ⚠ 名字不能叫 _MOTION_WORDS：上面 578 行那个同名变量是**编译好的正则**，
 #   模型画的动画用它判断"这句话是不是在要动"。今天新加的这个元组覆盖了它，
 #   导致 `_MOTION_WORDS.search(...)` 报 AttributeError: 'tuple' object has no attribute 'search'
@@ -858,6 +882,13 @@ def _bits_anim_code(bits: bytes, motion: str = "bob") -> str:
     sway  左右摇摆 3 像素
     pulse 每 1.6 秒闪一次（明暗节奏）
     """
+    # 在生成时就把位图铺满，而不是渲染时拉：这样 sway/bob 的 3 像素振幅
+    # 仍是最终屏幕上的 3 像素，不会被放大成 13 像素。
+    # 会平移的模板留 4 像素边距（120x56），否则铺到 124x60 后一 blit 位移就被裁掉。
+    if motion in ("sway", "bob"):
+        bits = _fit_rows(bits, target_w=120, target_h=56)
+    else:
+        bits = _fit_rows(bits)
     lit = "".join("\\x%02x" % b for b in bits)
     if motion == "sway":
         body = "    dx = int(round(3 * math.sin(t * 1.8)))\n    c.blit(dx, 0, 128, 64, _BITS)"
@@ -866,7 +897,8 @@ def _bits_anim_code(bits: bytes, motion: str = "bob") -> str:
                 "        c.blit(0, 0, 128, 64, _BITS)")
     else:
         body = "    dy = int(round(2.5 * math.sin(t * 2.2)))\n    c.blit(0, dy, 128, 64, _BITS)"
-    return ('import math\n\n'
+    return ('# @fit-baked 生成画面：已裁到主体铺满 128x64（运动在原位）\n'
+            'import math\n\n'
             '# 由位图 + 运动模板生成（128x64 1bit，按行 MSB）\n'
             '_BITS = b"%s"\n\n\n'
             'def draw(c, t, p):\n'
@@ -878,8 +910,10 @@ def _svg_bits_code(bits: bytes, motion: Optional[str] = None) -> str:
     """生成一段 draw()：把预渲染好的位图 blit 上去。沙箱没有 bytes()，所以用字面量。"""
     if motion and motion != "none":
         return _bits_anim_code(bits, motion)
+    bits = _fit_rows(bits)
     lit = "".join("\\x%02x" % b for b in bits)
-    return ('# 由 SVG 光栅化而来（128x64 1bit，按行 MSB）\n'
+    return ('# @fit-baked 生成画面：已裁到主体铺满 128x64（运动在原位）\n'
+            '# 由 SVG 光栅化而来（128x64 1bit，按行 MSB）\n'
             '_BITS = b"%s"\n\n\n'
             'def draw(c, t, p):\n'
             '    c.clear()\n'
@@ -1037,7 +1071,10 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
         import os as _os
         import tempfile as _tf
         src_png = _os.path.join(_tf.gettempdir(), "sd_source_%s.png" % _os.getpid())
-        frame = sd_draw.render(description, verbose=verbose, source_out=src_png)
+        # fill=False：to_frame 只做等比裁切，铺满统一交给 Renderer 的 # @fit，
+        # 否则会二次拉伸（实测点亮率 4.1% -> 5.3%，海豚被拉扁）
+        frame = sd_draw.render(description, verbose=verbose, source_out=src_png,
+                               fill=False)
         _remember_source(description, "sd", src_png)
     except Exception as e:  # noqa: BLE001
         if verbose:
@@ -1226,6 +1263,9 @@ def _code_for_canvas(description: str, use_cache: bool = True,
         if verbose:
             print("[agent] 代码已缓存：%s" % path)
     _remember_source(description, "code", code)
+    # 打标记：让 sandbox.Renderer 渲染后裁到主体铺满（素材库的手工图标没这标记）
+    if not code.startswith("# @fit"):
+        code = "# @fit 生成画面：渲染后裁到主体铺满 128x64\n" + code
     return code
 
 

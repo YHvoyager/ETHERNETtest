@@ -235,6 +235,23 @@ class Renderer:
         self.timeout = timeout
         self.fn, self.globals = compile_draw(code, func_name)
 
+        # 生成画面的铺满策略（素材库手绘图标两种标记都没有，保持原样）：
+        #   @fit-baked -> 位图在生成时已经铺满，渲染时别再拉，否则微动幅度也被放大
+        #   @fit       -> 老缓存/画布代码，渲染时铺满
+        #   _BITS = b  -> 老位图缓存的隐式标记
+        head = (code or "")[:400]
+        self._fit_baked = "# @fit-baked" in head
+        self._fit_live = (not self._fit_baked) and (
+            "# @fit" in head or "_BITS = b" in head)
+        # 只算一次变换，后续帧复用。每帧重新量外接框会把 sway/bob 重新居中，
+        # 微动就消失了（用户选 ninfer 就是为了动图，不能牺牲）。
+        self._fit_transform = None
+        # 老位图缓存里的 sway/bob 模板：铺满后还要平移 3 像素，
+        # 留 4 像素边距，不然第一帧就把边缘裁掉了。
+        self._fit_target = ((120, 56) if ("dx = int(round(3" in (code or "")
+                                          or "dy = int(round(2.5" in (code or ""))
+                            else (124, 60))
+
     def render_canvas(self, t: float,
                       params: Optional[Dict] = None) -> Canvas:
         """
@@ -290,7 +307,19 @@ class Renderer:
 
     def render(self, t: float, params: Optional[Dict] = None) -> bytes:
         """渲染一帧，直接返回 1024 字节，可以丢给 Board.send_frame()。"""
-        return self.render_canvas(t, params).pack()
+        frame = self.render_canvas(t, params).pack()
+        if self._fit_live:
+            try:
+                import img2oled
+                # 复用首帧算出的变换：位图在帧之间平移时，输出跟着平移，
+                # 不会被"重新居中"抹掉。
+                frame, self._fit_transform = img2oled.fit_frame_ex(
+                    frame, target_w=self._fit_target[0],
+                    target_h=self._fit_target[1],
+                    transform=self._fit_transform)
+            except Exception:  # noqa: BLE001 —— 放大失败就用原图，别让播放崩
+                pass
+        return frame
 
 
 # ---------------------------------------------------------------------------

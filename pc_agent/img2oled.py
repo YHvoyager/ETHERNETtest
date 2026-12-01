@@ -244,6 +244,94 @@ def pack_pages(on, w, h) -> bytes:
     return bytes(out)
 
 
+def fit_transform(frame: bytes, w: int = 128, h: int = 64,
+                  target_w: int = 124, target_h: int = 60,
+                  max_stretch: float = 4.6):
+    """
+    只算「怎么铺满」的变换参数，不改帧。
+
+    返回 (x0, y0, cw, ch, ow, oh, offx, offy) 或 None（空帧 / 本来就铺满了）。
+    拆出这一步是为了让动画所有帧共用同一个变换：如果每帧都重新量外接框，
+    sway/bob 的位移会被"重新居中"抵消掉，用户就看不到微动了。
+
+    max_stretch 是横向/纵向缩放比的上限。1.9 太保守：冰激凌原本只占 22% 宽，
+    1.9 倍后仍只有 41%，用户仍看到两边空着。4.6 才能把细长主体拉到满宽。
+    """
+    on = bytearray(w * h)
+    for y in range(h):
+        page, bit = y >> 3, 1 << (y & 7)
+        base = page * w
+        for x in range(w):
+            if frame[base + x] & bit:
+                on[y * w + x] = 1
+
+    xs, ys = [], []
+    for y in range(h):
+        row = y * w
+        for x in range(w):
+            if on[row + x]:
+                xs.append(x)
+                ys.append(y)
+    if not xs:
+        return None
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    cw, ch = x1 - x0 + 1, y1 - y0 + 1
+
+    # 构图已经铺开的（宽高都 >= 85%）不要动：老缓存的汉堡是分散两团，
+    # 再 fit 会把缺陷放大成"两个怪东西"。
+    if cw >= w * 0.85 and ch >= h * 0.85:
+        return None
+
+    base_w = cw * (float(target_h) / ch)
+    sx = min(float(target_w) / base_w, max_stretch) if base_w > 0 else 1.0
+    sx = max(1.0, sx)
+    ow = max(1, min(target_w, int(base_w * sx)))
+    oh = target_h
+    offx, offy = (w - ow) // 2, (h - oh) // 2
+    return x0, y0, cw, ch, ow, oh, offx, offy
+
+
+def apply_fit(frame: bytes, tf, w: int = 128, h: int = 64) -> bytes:
+    """按给定变换贴一帧；tf=None 时原样返回。"""
+    if tf is None:
+        return frame
+    x0, y0, cw, ch, ow, oh, offx, offy = tf
+    on = bytearray(w * h)
+    for y in range(h):
+        page, bit = y >> 3, 1 << (y & 7)
+        base = page * w
+        for x in range(w):
+            if frame[base + x] & bit:
+                on[y * w + x] = 1
+
+    out = bytearray(w * ((h + 7) // 8))
+    for y in range(oh):
+        sy = y0 + int(y * ch / oh)
+        for x in range(ow):
+            sx_src = x0 + int(x * cw / ow)
+            if on[sy * w + sx_src]:
+                dy = offy + y
+                out[(dy >> 3) * w + offx + x] |= 1 << (dy & 7)
+    return bytes(out)
+
+
+def fit_frame_ex(frame: bytes, w: int = 128, h: int = 64,
+                 target_w: int = 124, target_h: int = 60,
+                 max_stretch: float = 4.6, transform=None):
+    """返回 (铺满后的帧, 本次用的变换)。transform 可传入上帧的变换以复用。"""
+    tf = transform if transform is not None else fit_transform(
+        frame, w, h, target_w, target_h, max_stretch)
+    return apply_fit(frame, tf, w, h), tf
+
+
+def fit_frame(frame: bytes, w: int = 128, h: int = 64,
+              target_w: int = 124, target_h: int = 60,
+              max_stretch: float = 4.6, transform=None) -> bytes:
+    """裁到墨迹外接框再铺满目标区域（非等比，横向最多 4.6 倍）。"""
+    out, _ = fit_frame_ex(frame, w, h, target_w, target_h, max_stretch, transform)
+    return out
+
+
 def save_png(frame: bytes, path: str, scale: int = 4, invert: bool = False):
     """存预览图：黑底白点，和 OLED 观感一致。"""
     w, h = W * scale, H * scale

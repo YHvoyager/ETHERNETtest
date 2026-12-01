@@ -1005,8 +1005,8 @@ def sd_code_for(description: str, verbose: bool = True) -> Optional[str]:
     本地 Stable Diffusion 出图路线：真的让模型画，再二值化成点阵。
 
     sd_draw.py 内部会"停引擎 -> 出图 -> 转点阵 -> 拉起引擎"（CPU 版要 2 GB 内存）。
-    出图约 60 秒（CPU，512x256，18 步）；CUDA 版能到 7 秒左右。
-    关掉这条路： set OLED_DRAW_SD=0
+    出图约 50~100 秒（CPU，512x512 原生方图 + 自动裁主体，18 步）；CUDA 版预计 ~7 秒。
+    关掉这条路： set OLED_DRAW_SD=0；强制走这条： set OLED_DRAW_SD=always
     """
     if (os.environ.get("OLED_DRAW_SD", "1") or "1") == "0":
         return None
@@ -1040,8 +1040,10 @@ def _clean_subject(text: str) -> str:
 def code_for(description: str, use_cache: bool = True,
              verbose: bool = True, backend: str = "auto") -> str:
     """
-    拿一段能用的绘图代码。优先级：
-      ① SVG 模板 ② 本地 SD ③ 部件清单 ④ 模型写 SVG ⑤ 模型写画布代码
+    拿一段能用的绘图代码。backend 控制谁先画：
+      backend="sd"     -> SD 优先，失败再回退 ninfer 路线
+      backend="ninfer" -> 走 ninfer 路线（模板/部件清单/模型写 SVG/模型写画布）
+      backend="auto"   -> 说"现画"才用 SD，否则 ninfer 路线（默认）
 
     backend 决定"谁来画"，界面上可切换：
       "sd"     —— 强制本地 Stable Diffusion：慢（~50 秒），最细，适合成品图

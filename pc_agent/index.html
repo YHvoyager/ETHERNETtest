@@ -229,7 +229,7 @@
           <button id="prevBtn">预览</button>
         </div>
 
-        <!-- 原图对照：SD 的 512x512 源图 / ninfer 的 SVG 或代码 -->
+        <!-- 原图对照：SD 的 512x256 源图 / ninfer 的 SVG 或代码 -->
         <div class="origbox" id="origBox">
           <div class="row" style="justify-content:space-between">
             <span class="hint" id="origKind">原图（生图前的样子）</span>
@@ -616,7 +616,7 @@ async function showSource(text) {
       node = el("pre", "", await r.text());
     }
     wrap.replaceChildren(node);
-    $("origKind").textContent = ct.includes("png") ? "SD 原图（512×512，转点阵之前）"
+    $("origKind").textContent = ct.includes("png") ? "SD 原图（512×256，转点阵之前）"
                               : ct.includes("svg") ? "SVG 原图（矢量，放大 6 倍）"
                               : "画布代码（ninfer 写的）";
     $("origSubject").textContent = text.trim().slice(0, 18);

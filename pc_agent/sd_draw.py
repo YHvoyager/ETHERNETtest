@@ -46,6 +46,9 @@ NEGATIVE = ("photo, shading, grayscale, gradient, color, blurry, text, hatching,
             "two, pair, duplicate, repeated, mirrored, side by side, split, "
             "multiple objects, frame, border, sparkles, stars, decoration, pattern, "
             "ornate, mandala, floral, rosette, symmetrical ornament, "
+            "footwear, boot, shoe, slipper, human leg, human foot, "
+            "colored, colorful, red, yellow, blue, pink, "
+            "partial frame, edge lines, crop marks, "
             "solid black, filled, silhouette, heavy ink")
 
 
@@ -115,9 +118,18 @@ def start_engine(verbose=True):
 #   实测 2026-12-01：引擎不在时"狗"直接进提示词，SD 吐出一整版花纹/曼陀罗。
 #   常见题材先走这张表，命中即走；没命中再试本地 27B。
 _ZH_EN = {
-    "狗": "a dog", "小狗": "a small dog", "狗崽": "a puppy", "小狗崽": "a puppy",
-    "猫": "a cat", "小猫": "a small cat", "猫咪": "a cat",
-    "鲸鱼": "a whale", "海豚": "a dolphin", "鲨鱼": "a shark", "鱼": "a fish",
+    # ⚠ 必须写"形状/姿态"而非裸名词：512x256 是 SD1.5 的分布外尺寸，
+    #   "a small cat" 实测被画成靴子；"a sitting cat with pointed ears..." 才稳。
+    "狗": "a standing dog with floppy ears, four legs and a tail",
+    "小狗": "a small standing dog with floppy ears, four legs and a tail",
+    "狗崽": "a puppy with floppy ears and a short tail",
+    "小狗崽": "a puppy with floppy ears and a short tail",
+    "猫": "a cat lying down in profile, pointed ears, whiskers and a long tail",
+    "小猫": "a small cat lying down in profile, pointed ears, whiskers and a long tail",
+    "猫咪": "a cat lying down in profile, pointed ears, whiskers and a long tail",
+    "鲸鱼": "a whale with a rounded body and a forked tail",
+    "海豚": "a dolphin with a dorsal fin and a streamlined body",
+    "鲨鱼": "a shark with a dorsal fin and a pointed snout", "鱼": "a fish with fins and a tail",
     "冰激凌": "an ice cream cone with two scoops", "冰淇淋": "an ice cream cone with two scoops",
     "汉堡": "a hamburger with sesame bun and lettuce", "热狗": "a hot dog",
     "飞机": "an airplane", "大象": "an elephant", "袋鼠": "a kangaroo",

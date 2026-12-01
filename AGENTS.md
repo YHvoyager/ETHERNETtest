@@ -3445,3 +3445,19 @@ CLI 直出的 `to_frame(fill=True)` 同步把拉伸上限提到 4.6（48.4% → 
 源图 512×256 是正常的站姿小狗（无复制/无花纹），点阵预览形状自然。
 同步删除 8 个旧 `#sd` 缓存，避免用户下次还看到拉伸/花纹的旧图。
 技术文档 §1/§2/§4.1/§6/§10 已同步改成 512×256。
+
+### 2026-12-01（续 5）— 小猫画成靴子；裸名词提示词不够
+
+用户接着发来"画一只小猫"，SD 原图是**一条腿/靴子 + 两个圆点**，完全不是猫。
+
+- 实际文件确认是 **512×256**（网页标签还写 512×512，是前端文案没改；已修
+  `index.html` 的 `origKind` 和注释）。
+- 根因不是尺寸，而是词典条目太笼统：`"小猫" -> "a small cat"`。
+  512×256 属 SD1.5 分布外尺寸，裸名词会被乱解释。
+- 改为写清**姿态/器官**：`a small cat lying down in profile, pointed ears, whiskers and a long tail`；
+  负向补 `footwear, boot, shoe, slipper, human leg, human foot, colored, colorful, partial frame`。
+- 实测三轮：
+  - `sitting cat` → 猫脸但左侧有 L 形边框、带彩色；
+  - `seed 7` → 灰底、猫被裁掉头尾；
+  - `lying down in profile`（seed 11）→ **侧躺小猫，占满宽度，形状正常**，保留。
+- 清掉 `小猫__sd_` 缓存，避免再命中靴子图。

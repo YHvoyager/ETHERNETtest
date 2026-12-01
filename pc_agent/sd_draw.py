@@ -151,11 +151,17 @@ def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
            "--width", str(width), "--height", str(height),
            "--steps", str(steps), "--cfg-scale", "8",
            "-s", str(seed), "-t", "16", "-o", out_png]
+    # ⚠ 先删旧文件！曾经只判断"文件存在不存在"，结果 sd-cli 出图失败时，
+    #   %TEMP%\sd_oled.png 留着昨天画鲸鱼那张，被当成今天"汉堡"的结果缓存下来
+    #   —— 用户看到"说画汉堡却一直显示鲸鱼"。必须保证这次的文件是这次生成的。
+    if os.path.exists(out_png):
+        os.remove(out_png)
     t0 = time.time()
     proc = subprocess.run(cmd, capture_output=True, timeout=900)  # 不要 text=True：sd-cli 输出含 GBK 字节，解码会崩
-    if not os.path.exists(out_png):
+    if proc.returncode != 0 or not os.path.exists(out_png):
         tail = (proc.stdout or b"")[-400:] + (proc.stderr or b"")[-400:]
-        raise RuntimeError("sd-cli 没出图：%s" % tail.decode("utf-8", "replace"))
+        raise RuntimeError("sd-cli 没出图（rc=%s）：%s"
+                           % (proc.returncode, tail.decode("utf-8", "replace")))
     if verbose:
         print("[sd] 出图 %.0fs -> %s" % (time.time() - t0, out_png))
     return out_png

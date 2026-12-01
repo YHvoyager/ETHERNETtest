@@ -431,6 +431,10 @@ async function say(text) {
       const row = el("div", "row");
       act.append(row);
       await playAnim(text, row, act, d.seconds || 0);
+      // ⚠ 发完图要把预览框同步成本次画面。旧版从不更新，
+      //   预览框就一直停在上一句（鲸鱼）——用户以为"汉堡画成了鲸鱼"。
+      //   这里会命中服务端的渲染缓存， ninfer 路线几乎 0 延迟。
+      try { await renderInto(text); } catch (e) { /* 板子已经播了，预览失败不打扰 */ }
       return;
     }
 
@@ -563,35 +567,46 @@ function kvBlock(pairs) {
 // ---------------------------------------------------------------------------
 // 预览：POST /render 拿 PNG blob
 // ---------------------------------------------------------------------------
+// 把一句话渲染到右边的预览框。send() 和「预览」按钮共用，避免两边行为不一致。
+async function renderInto(text) {
+  const t = parseFloat($("pt").value) || 0;
+  const blob = await post("/render", { text, t, backend }, true);
+  if (blob instanceof Blob) {
+    if ($("preview").dataset.url) URL.revokeObjectURL($("preview").dataset.url);
+    const url = URL.createObjectURL(blob);
+    $("preview").src = url;
+    $("preview").dataset.url = url;
+    $("preview").style.display = "block";
+    $("previewEmpty").style.display = "none";
+  } else {
+    $("previewEmpty").textContent = blob.error || "这条不是画面请求";
+    $("previewEmpty").style.display = "block";
+    $("preview").style.display = "none";
+  }
+}
+
 async function preview() {
   const text = $("say").value.trim() || lastSaid();
   if (!text) return;
   $("prevBtn").disabled = true;
   try {
-    const t = parseFloat($("pt").value) || 0;
-    const blob = await post("/render", { text, t, backend }, true);
-    if (blob instanceof Blob) {
-      if ($("preview").dataset.url) URL.revokeObjectURL($("preview").dataset.url);
-      const url = URL.createObjectURL(blob);
-      $("preview").src = url;
-      $("preview").dataset.url = url;
-      $("preview").style.display = "block";
-      $("previewEmpty").style.display = "none";
-    } else {
-      $("previewEmpty").textContent = blob.error || "这条不是画面请求";
-      $("previewEmpty").style.display = "block";
-      $("preview").style.display = "none";
-    }
+    await renderInto(text);
   } catch (e) {
     $("previewEmpty").textContent = "渲染失败：" + e;
+    $("previewEmpty").style.display = "block";
+    $("preview").style.display = "none";
   } finally {
     $("prevBtn").disabled = false;
   }
 }
 
 function lastSaid() {
-  const first = $("log").querySelector(".turn .said");
-  return first ? first.textContent.replace(/\d\d:\d\d:\d\d$/, "").trim() : "";
+  // ⚠ 必须取【最后一条】。旧版用 querySelector 取第一条，
+  //   结果用户画完鲸鱼再画汉堡，点「预览」还是拿鲸鱼那句去渲染 ——
+  //   表现就是"我明明说画汉堡，它一直显示鲸鱼"。
+  const all = $("log").querySelectorAll(".turn .said");
+  const last = all[all.length - 1];
+  return last ? last.textContent.replace(/\d\d:\d\d:\d\d$/, "").trim() : "";
 }
 
 // ---------------------------------------------------------------------------

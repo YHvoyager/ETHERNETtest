@@ -168,15 +168,20 @@ def generate(subject: str, out_png: str, steps: int = 18, seed: int = 11,
     return out_png
 
 
-def to_frame(png: str, threshold: int = 120) -> bytes:
+def to_frame(png: str, threshold: int = 120, fill: bool = True) -> bytes:
     """
-    图片 -> 1024 字节页格式帧：**自动裁到主体，再等比铺满 128x64**。
+    图片 -> 1024 字节页格式帧：**自动裁到主体，再铺满 128x64**。
 
     【为什么不再固定按 2:1 生成】
-    试过两轮"直接生成 512x256"，汉堡能成、冰激凌连续三次都画成两个碗/一堆装饰——
-    SD1.5 只学过 512x512 方图，2:1 属于训练分布之外，宽画布会诱导它"填满宽度"。
-    所以改成：**512x512 原生尺寸出图**（最稳），再按墨迹外接框裁掉空白，
-    等比缩放到 128x64 居中。主体多高就占多高，不会被拉变形，也不会浪费像素。
+    SD1.5 只学过 512x512 方图，2:1 属于训练分布之外，宽画布会诱导它"填满宽度"
+    （实测冰激凌连出三个碗）。所以是 **512x512 出图 + 后处理裁切**。
+
+    【fill=True：非等比铺满】
+    旧版用 `min(126/cw, 60/ch)` 等比缩放：方图主体缩放后约 60x60，
+    在 128x64 屏上**左右各空 34 像素**（用户截图就是这个问题）。
+    现在改成宽高**分别缩放**到 124x60，把主体拉宽填满；
+    横向拉伸上限和 `img2oled.fit_frame` 一致（4.6 倍），细长主体也能铺满。
+    fill=False 保留旧行为（纯等比，供 agent 统一交给 Renderer 铺满，避免二次拉伸）。
     """
     import img2oled
 
@@ -198,8 +203,20 @@ def to_frame(png: str, threshold: int = 120) -> bytes:
     y0, y1 = max(0, min(ys) - pad), min(h - 1, max(ys) + pad)
     cw, ch = x1 - x0 + 1, y1 - y0 + 1
 
-    scale = min(126.0 / cw, 60.0 / ch)      # 留 1~2 像素边，别贴死边
-    ow, oh = max(1, int(cw * scale)), max(1, int(ch * scale))
+    # 目标尺寸：留 2 像素边，别贴死屏
+    TARGET_W, TARGET_H = 124, 60
+    MAX_STRETCH = 4.6    # 与 img2oled.fit_frame 一致：细长主体也要能拉到满宽
+    if fill:
+        # 先按高度等比缩放，得到"不变形"的基准宽度
+        base_w = cw * (float(TARGET_H) / ch)
+        # 横向拉伸比：想把 base_w 拉到 TARGET_W，但最多 1.9 倍
+        sx = min(float(TARGET_W) / base_w, MAX_STRETCH) if base_w > 0 else 1.0
+        sx = max(1.0, sx)          # 主体本来就宽于屏时不要往回缩
+        ow = max(1, min(TARGET_W, int(base_w * sx)))
+        oh = TARGET_H
+    else:
+        scale = min(float(TARGET_W) / cw, float(TARGET_H) / ch)
+        ow, oh = max(1, int(cw * scale)), max(1, int(ch * scale))
 
     # ⚠ 先缩**灰度**再二值化，不能先二值化再缩：
     #   先二值化的话，块内墨迹过半就整块点亮，细线会糊成一片白块（实测汉堡变面饼）。
@@ -219,7 +236,7 @@ def to_frame(png: str, threshold: int = 120) -> bytes:
 
 def render(subject: str, steps: int = 18, seed: int = 11,
            keep_engine: bool = False, verbose: bool = True,
-           source_out: Optional[str] = None) -> bytes:
+           source_out: Optional[str] = None, fill: bool = True) -> bytes:
     """
     一句话 -> 一帧。内部处理引擎让位与恢复。
 
@@ -238,7 +255,7 @@ def render(subject: str, steps: int = 18, seed: int = 11,
         if source_out:
             import shutil
             shutil.copyfile(tmp, source_out)
-        frame = to_frame(tmp)
+        frame = to_frame(tmp, fill=fill)
         if verbose:
             ink = sum(bin(b).count("1") for b in frame)
             print("[sd] 点阵 OK（点亮率 %.1f%%）" % (ink * 100.0 / 8192))
@@ -255,6 +272,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--steps", type=int, default=18)
     ap.add_argument("--threshold", type=int, default=120)
+    ap.add_argument("--no-fill", action="store_true",
+                    help="用旧的等比缩放（两边留空），默认非等比铺满 128x64")
     ap.add_argument("--keep-engine", action="store_true", help="不停引擎（内存够时用）")
     ap.add_argument("--send", metavar="HOST", help="UDP 发一帧到板子")
     ap.add_argument("--port", type=int, default=5000)
@@ -268,7 +287,7 @@ def main() -> int:
     try:
         png = prefix + ".src.png"
         generate(subject_en, png, steps=args.steps, seed=args.seed)
-        frame = to_frame(png, threshold=args.threshold)
+        frame = to_frame(png, threshold=args.threshold, fill=not args.no_fill)
     finally:
         if stopped:
             start_engine()
